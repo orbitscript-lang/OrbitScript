@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 
-use crate::object::{Gc, LuaHeap, Proto, Value};
+use crate::object::{Gc, HashSeed, LuaHeap, Proto, Value};
 use crate::stack::{Buffer, LibraryRow, Stack, StackResult, library_row};
 use crate::vm::op::{CaptureSource, Constant, UnlinkedChunk, UnlinkedProto, format};
 use orbit_macros::native;
@@ -17,7 +17,8 @@ fn dump(s: &mut Stack<'_>) -> StackResult<Buffer> {
     };
     let strip = s.to_boolean(2);
     let chunk = unlink(s.heap(), root);
-    Ok(Buffer(format::encode(&chunk, strip)))
+    let seed = HashSeed::of(s.heap());
+    Ok(Buffer(format::encode_with(&chunk, strip, seed)))
 }
 
 /// Rebuild the plain-data chunk whose main function is `root`. Prototypes
