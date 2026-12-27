@@ -21,7 +21,7 @@
 //! [`crate::verify`]'s job.
 
 use core::fmt;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use crate::{
     CaptureSource, Constant, DebugInfo, FunctionName, LocalInfo, LocalSlot, Op, OperandOrigin,
@@ -74,7 +74,7 @@ pub fn encode(chunk: &UnlinkedChunk, strip: bool) -> Vec<u8> {
     w.bytes(if strip { b"?" } else { chunk.name.as_bytes() });
     w.bytes(if strip { b"=?" } else { &chunk.source });
     w.uint(chunk.protos.len() as u64);
-    let mut strings = HashMap::new();
+    let mut strings = BTreeMap::new();
     for p in &chunk.protos {
         proto(&mut w, p, strip, &mut strings);
     }
@@ -432,12 +432,13 @@ pub fn decode_op(bytes: &[u8]) -> Result<Op> {
 }
 
 /// `strings` maps each string constant written so far to its position in
-/// that sequence.
+/// that sequence. It is an ordered map, as scripts pick the strings: a hash
+/// map would need a secret seed.
 fn proto<'a>(
     w: &mut Writer,
     p: &'a UnlinkedProto,
     strip: bool,
-    strings: &mut HashMap<&'a [u8], u64>,
+    strings: &mut BTreeMap<&'a [u8], u64>,
 ) {
     match &p.name {
         FunctionName::Main => w.0.push(0),

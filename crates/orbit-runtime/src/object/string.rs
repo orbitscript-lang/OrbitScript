@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use orbit_gc::{Gc, Liveness, Marker, Trace};
 
 use crate::object::{LuaHeap, LuaSpace};
+use crate::vm::CheapHash;
 
 /// Strings up to this many bytes are interned, so equal short strings are
 /// the same handle.
@@ -660,7 +661,7 @@ mod tests {
 /// which [`LuaStr`] doesn't store, and a pointer that doesn't move.
 #[derive(Debug, Default)]
 pub(crate) struct CStrings {
-    copies: HashMap<Gc<LuaStr>, Box<[u8]>>,
+    copies: HashMap<Gc<LuaStr>, Box<[u8]>, CheapHash>,
 }
 
 impl CStrings {

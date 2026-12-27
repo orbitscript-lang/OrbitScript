@@ -1,6 +1,6 @@
 //! Linking: turning the compiler's plain-data output into heap objects.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use crate::object::string::MAX_SHORT;
@@ -46,7 +46,8 @@ pub(crate) fn link(
         let mut linked: Vec<Option<Gc<Proto>>> = vec![None; n];
         // Equal long-string constants share one string across the chunk's functions, as in
         // lua5.5 (`string.format("%p")` shows it). Short strings are interned anyway.
-        let mut long_strs: HashMap<&[u8], Gc<LuaStr>> = HashMap::new();
+        // An ordered map, as a chunk's author picks the keys: a hash map would need a secret seed.
+        let mut long_strs: BTreeMap<&[u8], Gc<LuaStr>> = BTreeMap::new();
         for i in (0..n).rev() {
             let u = &chunk.protos[i];
             let consts: Vec<Value> = u

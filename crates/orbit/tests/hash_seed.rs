@@ -38,3 +38,28 @@ fn the_default_seed_differs_between_isolates() {
     // 192 keys in another order by chance is all but impossible.
     assert_ne!(order(Config::default()), order(Config::default()));
 }
+
+/// Loading and dumping keep equal long strings as one constant, whatever
+/// order the chunk uses them in.
+#[test]
+fn equal_long_strings_stay_one_string() {
+    let mut iso = Runtime::new().new_isolate(Config::default().fixed_hash_seed(42));
+    orbit_std::install(&mut iso, &orbit_std::Options::default()).unwrap();
+    let long = |c: char| c.to_string().repeat(100);
+    let (a, b) = (long('a'), long('b'));
+    let src = format!(
+        "local function f() return '{b}', '{a}', '{b}' end
+         local function check(f)
+             local x, y, z = f()
+             local p = string.format
+             assert(p('%p', x) == p('%p', z) and p('%p', x) ~= p('%p', y))
+             assert(x == '{b}' and y == '{a}')
+         end
+         check(f)
+         local bytes = string.dump(f, true)
+         check(load(bytes, 'f', 'b'))
+         local _, copies = bytes:gsub('{b}', '')
+         assert(copies == 1)"
+    );
+    iso.exec(Chunk::new(&src)).unwrap_or_else(|e| panic!("{e}"));
+}

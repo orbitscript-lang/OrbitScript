@@ -20,7 +20,7 @@
 //! stopped program through the usual debug interface ([`Paused`]) and can
 //! run code in it. Lua hooks and further stops are off meanwhile.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -172,7 +172,7 @@ pub(crate) struct Debugger {
     pub(crate) watch: bool,
     events: Option<Box<dyn DebugEvents>>,
     /// Breakpoints by chunk source (`@file.lua`).
-    breakpoints: HashMap<Box<[u8]>, Vec<Breakpoint>>,
+    breakpoints: BTreeMap<Box<[u8]>, Vec<Breakpoint>>,
     /// Bumped whenever breakpoints change, so functions are checked again
     /// ([`ProtoCode::debug_mark`]). Never 0, the mark of an unchecked
     /// function.

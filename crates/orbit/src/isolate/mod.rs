@@ -166,12 +166,21 @@ impl Config {
         self
     }
 
-    /// Hash strings and table keys with this seed instead of a random one,
-    /// so that a run repeats exactly: the same collisions, the same probes,
-    /// the same instruction count. Only for benchmarks and other
-    /// measurements. Whoever knows the seed can choose keys that all
-    /// collide and make every lookup in a table slow, so an isolate that
-    /// sees untrusted input keeps the random seed (the default).
+    /// Hash strings and table keys with this seed instead of a random one
+    /// from the operating system. It is for two cases:
+    ///
+    /// - Benchmarks and other measurements, where a known seed makes a run
+    ///   repeat exactly: the same collisions, the same probes, the same
+    ///   instruction count.
+    /// - Systems where `std` may have no source of random numbers and
+    ///   panics when asked for one, such as UEFI. Creating and running an
+    ///   isolate with a seed never asks `std` for randomness, except for
+    ///   what `math.random` starts from.
+    ///
+    /// Whoever knows the seed can choose keys that all collide and make
+    /// every lookup in a table slow. So for an isolate that sees untrusted
+    /// input, keep the default or pass a number from a source of your own
+    /// that can't be predicted, a new one for each isolate.
     pub fn fixed_hash_seed(mut self, seed: u64) -> Config {
         self.hash_seed = Some(seed);
         self
