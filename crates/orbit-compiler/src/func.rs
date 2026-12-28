@@ -120,10 +120,10 @@ pub(crate) struct Compiled {
 pub(crate) struct FuncState<'a> {
     // What is being compiled.
     pub chunk: &'a Chunk,
-    pub id: FuncId,
     pub f: &'a Function,
-    /// `<const>` values of every function's locals, for folding captured constants too.
-    pub const_locals: &'a [Vec<Option<ConstVal>>],
+    /// The constant value of each local and each capture that has one.
+    const_locals: &'a [Option<ConstVal>],
+    const_captures: &'a [Option<ConstVal>],
     /// The constant value of each operator expression that has one ([`consts::operators`]).
     pub folded: Vec<Option<ConstVal>>,
     /// The capture that always holds the running closure, if any (see [`self_capture`]).
@@ -223,15 +223,16 @@ impl<'a> FuncState<'a> {
     pub fn new(
         chunk: &'a Chunk,
         id: FuncId,
-        const_locals: &'a [Vec<Option<ConstVal>>],
+        const_locals: &'a [Option<ConstVal>],
+        const_captures: &'a [Option<ConstVal>],
         self_local: Option<LocalId>,
     ) -> Self {
         let f = chunk.function(id);
         FuncState {
             chunk,
-            id,
             f,
             const_locals,
+            const_captures,
             self_capture: self_local.and_then(|l| self_capture(chunk, id, l)),
             code: Vec::new(),
             consts: ConstPool {
@@ -877,7 +878,7 @@ impl<'a> FuncState<'a> {
 
     /// Local `l`'s compile-time value, if it needs no register or cell for having one.
     fn const_local(&self, l: LocalId) -> Option<ConstVal> {
-        self.const_locals[self.id.index()][l.index()].filter(|_| !self.f.local(l).captured)
+        self.const_locals[l.index()].filter(|_| !self.f.local(l).captured)
     }
 
     /// Records `l` as declared in the current scope with `slot` (for scope exit and the
@@ -917,23 +918,8 @@ impl<'a> FuncState<'a> {
 
     /// The compile-time value of capture `c` of this function, if it resolves to a `<const>`
     /// local of an enclosing function with a constant value.
-    pub fn capture_const(&self, c: orbit_hir::CaptureId) -> Option<ConstVal> {
-        let mut func = self.id;
-        let mut cap = c;
-        loop {
-            let f = self.chunk.function(func);
-            let parent = f.parent?;
-            match f.capture(cap).from {
-                orbit_hir::CaptureFrom::ParentLocal(l) => {
-                    return self.const_locals[parent.index()][l.index()];
-                }
-                orbit_hir::CaptureFrom::ParentCapture(pc) => {
-                    func = parent;
-                    cap = pc;
-                }
-                orbit_hir::CaptureFrom::Env => return None,
-            }
-        }
+    pub fn capture_const(&self, c: CaptureId) -> Option<ConstVal> {
+        self.const_captures[c.index()]
     }
 }
 

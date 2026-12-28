@@ -20,8 +20,9 @@ use walk::{Items, Level, Next, OpenHole, OpenImpl, OpenMatch, OpenTemplate, Task
 /// (`orbit-check`, a language server) and never change how a program runs.
 #[derive(Clone, Debug)]
 pub struct ParseOptions {
-    /// Maximum nesting of blocks and expressions, so deeply nested input can't overflow the
-    /// Rust stack.
+    /// How many constructs may be open inside each other. The compiler needs no limit, because
+    /// it keeps nested code on the heap; a tool whose own passes over the tree recurse sets one
+    /// that its stack has room for.
     pub max_depth: u32,
     /// Build a [`TypeKind`] tree for every type annotation (otherwise only spans are kept).
     pub type_trees: bool,
@@ -46,7 +47,7 @@ pub struct ParseOptions {
 impl Default for ParseOptions {
     fn default() -> ParseOptions {
         ParseOptions {
-            max_depth: 200,
+            max_depth: u32::MAX,
             type_trees: false,
             stub: false,
             doc_comments: false,
@@ -145,6 +146,7 @@ fn parse_module(
         prev_end: 0,
         tasks: Vec::new(),
         max_depth: options.max_depth as usize,
+        gave_up: false,
         type_trees: options.type_trees,
         stub: options.stub,
         recover: options.recover,
@@ -157,7 +159,19 @@ fn parse_module(
     };
     p.advance()?;
     let start = p.tok.span.start;
-    let mut body = p.run()?;
+    let mut body = match p.run() {
+        Ok(body) => body,
+        // Nested too deeply to go on.
+        Err(d) if p.recover => {
+            p.errors.push(d);
+            Block {
+                stmts: Vec::new(),
+                tail: None,
+                span: Span::default(),
+            }
+        }
+        Err(d) => return Err(d),
+    };
     body.span = Span::new(start.min(p.tok.span.end), src.len() as u32);
     let comments = p.lx.take_comments();
     let errors = std::mem::take(&mut p.errors);
@@ -201,6 +215,9 @@ struct Parser<'a> {
     /// The constructs around the current token, outermost first.
     tasks: Vec<Task<'a>>,
     max_depth: usize,
+    /// The source nests past `max_depth`, which nothing recovers from: each construct around
+    /// the error would go on to the next one that is too deep.
+    gave_up: bool,
     type_trees: bool,
     stub: bool,
     recover: bool,
@@ -243,6 +260,10 @@ const STATEMENT_KEYWORDS: &[Keyword] = &[
     Keyword::Match,
 ];
 const ITEM_KEYWORDS: usize = 10;
+
+/// How deeply patterns nest. Each field a pattern tests is read from the matched value again, so
+/// the code for nested patterns grows with the square of their depth.
+const MAX_PATTERN_DEPTH: u32 = 32;
 
 impl<'a> Parser<'a> {
     // ---- tokens -------------------------------------------------------------------------------
@@ -1851,59 +1872,32 @@ impl<'a> Parser<'a> {
 
     // ---- patterns -----------------------------------------------------------------------------
 
-    /// A pattern. The patterns around the current token are kept in `outer`, not on the native
-    /// stack, so nesting is not limited by it.
     fn pattern(&mut self) -> PResult<Pat> {
-        let mut outer: Vec<(PatLevel, OpenPat)> = Vec::new();
-        let mut level = self.pat_level()?;
-        loop {
-            let mut step = self.pat_primary()?;
-            loop {
-                let pat = match step {
-                    PatStep::Done(pat) => pat,
-                    PatStep::Open(open) => {
-                        outer.push((level, open));
-                        if self.tasks.len() + outer.len() > self.max_depth {
-                            return Err(self.too_deep());
-                        }
-                        level = self.pat_level()?;
-                        break;
-                    }
-                };
-                if self.eat(Punct::Pipe)? {
-                    level.alts.push(pat);
-                    break;
-                }
-                let pat = if level.alts.is_empty() {
-                    pat
-                } else {
-                    level.alts.push(pat);
-                    Pat {
-                        kind: PatKind::Or(level.alts),
-                        span: self.span_from(level.start),
-                    }
-                };
-                let Some((around, open)) = outer.pop() else {
-                    return Ok(pat);
-                };
-                level = around;
-                step = self.pat_part(open, pat)?;
-            }
-        }
+        self.pattern_in(0)
     }
 
-    /// The start of a pattern: an optional `|`.
-    fn pat_level(&mut self) -> PResult<PatLevel> {
+    /// A pattern inside `depth` others.
+    fn pattern_in(&mut self, depth: u32) -> PResult<Pat> {
         let start = self.tok.span.start;
         self.eat(Punct::Pipe)?;
-        Ok(PatLevel {
-            start,
-            alts: Vec::new(),
+        let first = self.pattern_single(depth)?;
+        if !self.is(Punct::Pipe) {
+            return Ok(first);
+        }
+        let mut alts = vec![first];
+        while self.eat(Punct::Pipe)? {
+            alts.push(self.pattern_single(depth)?);
+        }
+        Ok(Pat {
+            kind: PatKind::Or(alts),
+            span: self.span_from(start),
         })
     }
 
-    /// One alternative of a pattern, or its start when it holds other patterns.
-    fn pat_primary(&mut self) -> PResult<PatStep> {
+    fn pattern_single(&mut self, depth: u32) -> PResult<Pat> {
+        if depth == MAX_PATTERN_DEPTH {
+            return Err(self.error(self.tok.span, "pattern nested too deeply"));
+        }
         let start = self.tok.span.start;
         let kind = match self.tok.kind {
             TokenKind::Ident(s) if s == self.sym_underscore => {
@@ -1920,27 +1914,35 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Ident(_) | TokenKind::Keyword(Keyword::SelfType) => {
                 let path = self.path_expr()?;
-                if self.eat(Punct::LBrace)? {
-                    return self.pat_fields(OpenStructPat {
-                        start,
-                        path,
-                        fields: Vec::new(),
-                    });
-                }
-                match path.kind {
-                    ExprKind::Name(sym) => PatKind::Bind {
-                        name: Name {
-                            sym,
-                            span: path.span,
+                if self.is(Punct::LBrace) {
+                    self.struct_pattern(path, depth)?
+                } else {
+                    match path.kind {
+                        ExprKind::Name(sym) => PatKind::Bind {
+                            name: Name {
+                                sym,
+                                span: path.span,
+                            },
+                            mutable: false,
                         },
-                        mutable: false,
-                    },
-                    _ => PatKind::Path(path),
+                        _ => PatKind::Path(path),
+                    }
                 }
             }
             TokenKind::Punct(Punct::LParen) => {
                 self.advance()?;
-                return self.pat_items(start, Vec::new());
+                let mut items = Vec::new();
+                while !self.is(Punct::RParen) {
+                    items.push(self.pattern_in(depth + 1)?);
+                    if !self.eat(Punct::Comma)? {
+                        break;
+                    }
+                }
+                self.expect(Punct::RParen)?;
+                if items.len() == 1 {
+                    return Ok(items.pop().expect("one pattern"));
+                }
+                PatKind::Tuple(items)
             }
             _ => {
                 let lit = self.literal_pattern()?;
@@ -1958,81 +1960,10 @@ impl<'a> Parser<'a> {
                 }
             }
         };
-        Ok(self.pat_done(start, kind))
-    }
-
-    /// Goes on with `open`, whose part `pat` is parsed.
-    fn pat_part(&mut self, open: OpenPat, pat: Pat) -> PResult<PatStep> {
-        match open {
-            OpenPat::Items { start, mut items } => {
-                items.push(pat);
-                if self.eat(Punct::Comma)? {
-                    return self.pat_items(start, items);
-                }
-                self.pat_items_end(start, items)
-            }
-            OpenPat::Field(mut open, name) => {
-                let pat = Some(pat);
-                open.fields.push(FieldPat { name, pat });
-                if self.eat(Punct::Comma)? {
-                    return self.pat_fields(open);
-                }
-                self.pat_fields_end(open, false)
-            }
-        }
-    }
-
-    /// The next of the patterns in parentheses, or their end.
-    fn pat_items(&mut self, start: u32, items: Vec<Pat>) -> PResult<PatStep> {
-        if self.is(Punct::RParen) {
-            return self.pat_items_end(start, items);
-        }
-        Ok(PatStep::Open(OpenPat::Items { start, items }))
-    }
-
-    fn pat_items_end(&mut self, start: u32, mut items: Vec<Pat>) -> PResult<PatStep> {
-        self.expect(Punct::RParen)?;
-        if items.len() == 1 {
-            return Ok(PatStep::Done(items.pop().expect("one pattern")));
-        }
-        Ok(self.pat_done(start, PatKind::Tuple(items)))
-    }
-
-    /// The fields of a struct pattern up to the next one with a pattern, or its end.
-    fn pat_fields(&mut self, mut open: OpenStructPat) -> PResult<PatStep> {
-        while !self.is(Punct::RBrace) {
-            if self.eat(Punct::DotDot)? {
-                return self.pat_fields_end(open, true);
-            }
-            let keyword = matches!(self.tok.kind, TokenKind::Keyword(_));
-            let name = self.member_name()?;
-            if self.eat(Punct::Colon)? {
-                return Ok(PatStep::Open(OpenPat::Field(open, name)));
-            }
-            if keyword {
-                return Err(self.keyword_binding(name));
-            }
-            open.fields.push(FieldPat { name, pat: None });
-            if !self.eat(Punct::Comma)? {
-                break;
-            }
-        }
-        self.pat_fields_end(open, false)
-    }
-
-    fn pat_fields_end(&mut self, open: OpenStructPat, rest: bool) -> PResult<PatStep> {
-        self.expect(Punct::RBrace)?;
-        let kind = PatKind::Struct {
-            path: open.path,
-            fields: open.fields,
-            rest,
-        };
-        Ok(self.pat_done(open.start, kind))
-    }
-
-    fn pat_done(&self, start: u32, kind: PatKind) -> PatStep {
-        let span = self.span_from(start);
-        PatStep::Done(Pat { kind, span })
+        Ok(Pat {
+            kind,
+            span: self.span_from(start),
+        })
     }
 
     fn literal_pattern(&mut self) -> PResult<Expr> {
@@ -2057,6 +1988,33 @@ impl<'a> Parser<'a> {
             kind,
             span: self.span_from(start),
         })
+    }
+
+    fn struct_pattern(&mut self, path: Expr, depth: u32) -> PResult<PatKind> {
+        self.expect(Punct::LBrace)?;
+        let mut fields = Vec::new();
+        let mut rest = false;
+        while !self.is(Punct::RBrace) {
+            if self.eat(Punct::DotDot)? {
+                rest = true;
+                break;
+            }
+            let keyword = matches!(self.tok.kind, TokenKind::Keyword(_));
+            let name = self.member_name()?;
+            let pat = if self.eat(Punct::Colon)? {
+                Some(self.pattern_in(depth + 1)?)
+            } else if keyword {
+                return Err(self.keyword_binding(name));
+            } else {
+                None
+            };
+            fields.push(FieldPat { name, pat });
+            if !self.eat(Punct::Comma)? {
+                break;
+            }
+        }
+        self.expect(Punct::RBrace)?;
+        Ok(PatKind::Struct { path, fields, rest })
     }
 
     /// `Name`, `Self` or `a::b::c` (for patterns and struct literals).
@@ -3110,30 +3068,4 @@ struct OpenFnType {
     unions: bool,
     params: Vec<Type>,
     rest: Option<Type>,
-}
-
-/// A pattern being parsed: `alt | alt | ...`.
-struct PatLevel {
-    start: u32,
-    alts: Vec<Pat>,
-}
-
-enum PatStep {
-    Done(Pat),
-    /// A pattern comes first, and then the rest of the `OpenPat`.
-    Open(OpenPat),
-}
-
-/// A pattern that waits for a part of it.
-enum OpenPat {
-    /// `(items, pat`
-    Items { start: u32, items: Vec<Pat> },
-    /// `path { fields, name: pat`
-    Field(OpenStructPat, Name),
-}
-
-struct OpenStructPat {
-    start: u32,
-    path: Expr,
-    fields: Vec<FieldPat>,
 }

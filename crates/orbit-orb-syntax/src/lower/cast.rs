@@ -211,23 +211,29 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
     /// The value of a path that names a cast's target: the struct's, enum's or variant's
     /// table.
     fn type_path(&mut self, path: &ast::Expr) -> LResult<ExprId> {
-        let name = match &path.kind {
+        let mut members = Vec::new();
+        let mut base = path;
+        while let K::Path { base: lhs, name } = &base.kind {
+            members.push((name.sym, base.span));
+            base = lhs;
+        }
+        let name = match base.kind {
             K::Name(sym) => ast::Name {
-                sym: *sym,
-                span: path.span,
+                sym,
+                span: base.span,
             },
-            K::SelfType => match self.self_type_name(path.span)? {
+            K::SelfType => match self.self_type_name(base.span)? {
                 Some(target) => target,
-                None => return Ok(self.error_expr(path.span)),
+                None => return Ok(self.error_expr(base.span)),
             },
-            K::Path { base, name } => {
-                let obj = self.type_path(base)?;
-                return Ok(self.field(obj, name.sym, path.span));
-            }
             _ => unreachable!("a cast target's path"),
         };
         let r = self.resolve(name)?;
-        Ok(self.resolved_expr(r, name.span))
+        let mut value = self.resolved_expr(r, name.span);
+        for (name, span) in members.into_iter().rev() {
+            value = self.field(value, name, span);
+        }
+        Ok(value)
     }
 
     /// `sym` names a type alias declared in an enclosing block.

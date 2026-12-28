@@ -1,12 +1,11 @@
-//! Deeply nested programs give a chunk or a "nested too deeply" error, never a stack
-//! overflow. Parsing, lowering and compiling all recurse, so the parser's depth limit only
-//! protects the stack if every pass fits within it: 200 levels must fit a 2 MiB thread stack
-//! (Rust's default for spawned threads) on every platform, in debug builds too, whose frames
-//! are much larger than release ones.
+//! Deeply nested programs compile, or give an error, but never overflow the stack: every pass
+//! keeps its pending work on the heap. The tests run on a small stack, where a pass that
+//! recursed over the source's nesting would overflow.
 
-use orbit_orb_syntax::{ParseOptions, parse_with, to_hir};
+use orbit_orb_syntax::{ParseOptions, parse, parse_recovering, to_hir};
 
-const STACK: usize = 2 << 20;
+const STACK: usize = 128 << 10;
+const LEVELS: usize = 5_000;
 
 /// A name, and the program nesting one construct `n` deep.
 type Shape = (&'static str, fn(usize) -> String);
@@ -67,87 +66,103 @@ const SHAPES: &[Shape] = &[
     ("functions", |n| {
         format!("{}{}", "fn f() {".repeat(n), "}".repeat(n))
     }),
+    ("else branches", |n| {
+        format!("{}1{}", "if true { 1 } else {".repeat(n), "}".repeat(n))
+    }),
+    ("for loops", |n| {
+        format!("{}{}", "for i in 1..2 {".repeat(n), "}".repeat(n))
+    }),
+    ("logical operators", |n| {
+        format!("let x = {}true{};", "true && (".repeat(n), ")".repeat(n))
+    }),
+    ("scopes", |n| {
+        format!("{}{}", "scope {".repeat(n), "}".repeat(n))
+    }),
+    ("templates", |n| {
+        format!("let x = {}1{};", "f\"{".repeat(n), "}\"".repeat(n))
+    }),
+    ("types", |n| {
+        format!("let x: {}int{} = [];", "[".repeat(n), "]".repeat(n))
+    }),
 ];
 
-/// Runs the whole front end and the compiler on `src`.
-fn compile(src: &str) -> Result<(), String> {
-    let hir = to_hir("test", src.as_bytes(), &ParseOptions::default())
-        .map_err(|d| d.to_message("test"))?;
-    orbit_compiler::compile(&hir).map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-#[test]
-fn nesting_at_the_limit_fits_a_2_mib_stack() {
+/// Runs `f` on a thread with a small stack.
+fn on_small_stack(f: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new()
         .stack_size(STACK)
-        .spawn(|| {
-            for (shape, nest) in SHAPES {
-                // Far past the limit: an error.
-                let err = compile(&nest(1000)).expect_err(shape);
-                assert!(err.contains("nested too deeply"), "{shape}: {err}");
-                // The deepest nesting accepted, which every pass must handle. (Some shapes
-                // run out of registers first.)
-                let (mut ok, mut too_deep) = (1, 1000);
-                compile(&nest(ok)).unwrap_or_else(|e| panic!("{shape}: {e}"));
-                while too_deep - ok > 1 {
-                    let mid = (ok + too_deep) / 2;
-                    match compile(&nest(mid)) {
-                        Ok(()) => ok = mid,
-                        Err(_) => too_deep = mid,
-                    }
-                }
-                assert!(ok >= 40, "{shape}: only {ok} levels accepted");
-            }
-        })
+        .spawn(f)
         .unwrap()
         .join()
         .unwrap();
 }
 
-/// Lowering keeps its pending work on the heap, so it takes nesting far deeper than a small
-/// native stack would. (Parsing and dropping the tree still recurse, on a large stack here.)
 #[test]
-fn lowering_does_not_recurse() {
-    const LEVELS: usize = 5_000;
-    let nests: &[(&str, &str, &str)] = &[
-        ("fn f() {", "", "}"),
-        ("match 1 { _ => ", "1", "}"),
-        ("if true {", "1", "}"),
-        ("if true { 1 } else {", "1", "}"),
-        ("while true {", "", "}"),
-        ("for i in 1..2 {", "", "}"),
-        ("print(", "1", ")"),
-        ("[", "1", "]"),
-        ("#{ a: ", "1", "}"),
-        ("1 ** ", "1", ""),
-        ("true && (", "true", ")"),
-        ("|x| ", "1", ""),
-        ("scope {", "", "}"),
-    ];
-    std::thread::Builder::new()
-        .stack_size(1 << 30)
-        .spawn(move || {
-            for &(open, middle, close) in nests {
-                let src = open.repeat(LEVELS) + middle + &close.repeat(LEVELS);
-                let options = ParseOptions {
-                    max_depth: u32::MAX,
-                    ..ParseOptions::default()
-                };
-                let ast = parse_with("deep", src.as_bytes(), &options)
-                    .unwrap_or_else(|e| panic!("{open}: {e}"));
-                std::thread::scope(|s| {
-                    std::thread::Builder::new()
-                        .stack_size(128 << 10)
-                        .spawn_scoped(s, || {
-                            let errors = orbit_orb_syntax::lower_collecting(&ast);
-                            assert!(errors.is_empty(), "{open}: {errors:?}");
-                        })
-                        .unwrap();
-                });
+fn nesting_has_no_limit() {
+    on_small_stack(|| {
+        for (shape, nest) in SHAPES {
+            let hir = to_hir("test", nest(LEVELS).as_bytes(), &ParseOptions::default())
+                .unwrap_or_else(|d| panic!("{shape}: {}", d.to_message("test")));
+            // A function has 255 registers, which some of the shapes run out of.
+            if let Err(e) = orbit_compiler::compile(&hir) {
+                let e = e.to_string();
+                assert!(e.contains("too many"), "{shape}: {e}");
             }
-        })
-        .unwrap()
-        .join()
-        .unwrap();
+        }
+    });
+}
+
+/// Source that ends inside its nesting: one error when parsing stops at the first, and as many
+/// as there are when it goes on.
+#[test]
+fn unclosed_nesting_is_an_error() {
+    on_small_stack(|| {
+        for (shape, nest) in SHAPES {
+            let mut src = nest(LEVELS).into_bytes();
+            src.truncate(src.len() / 2);
+            assert!(parse("test", &src).is_err(), "{shape}");
+            let (_, errors) = parse_recovering("test", &src, &ParseOptions::default());
+            assert!(!errors.is_empty(), "{shape}");
+        }
+    });
+}
+
+/// Patterns are the exception: the code for a nested pattern grows with the square of its depth.
+#[test]
+fn patterns_have_a_limit() {
+    let nested = |n: usize| {
+        let src = format!(
+            "match 1 {{ {}x{} => 1, _ => 2 }}",
+            "(_, ".repeat(n),
+            ")".repeat(n)
+        );
+        parse("test", src.as_bytes()).map(|_| ())
+    };
+    nested(30).unwrap_or_else(|d| panic!("{}", d.to_message("test")));
+    let err = nested(5_000).unwrap_err().to_message("test");
+    assert!(err.contains("pattern nested too deeply"), "{err}");
+}
+
+/// A tool whose own passes recurse can ask for a limit.
+#[test]
+fn a_limit_can_be_set() {
+    let options = ParseOptions {
+        max_depth: 100,
+        ..ParseOptions::default()
+    };
+    on_small_stack(move || {
+        for (shape, nest) in SHAPES {
+            let (_, errors) = parse_recovering("test", nest(LEVELS).as_bytes(), &options);
+            let first = errors
+                .first()
+                .unwrap_or_else(|| panic!("{shape}: no error"));
+            let message = first.to_message("test");
+            assert!(message.contains("nested too deeply"), "{shape}: {message}");
+            assert!(
+                parse_recovering("test", nest(10).as_bytes(), &options)
+                    .1
+                    .is_empty(),
+                "{shape}"
+            );
+        }
+    });
 }

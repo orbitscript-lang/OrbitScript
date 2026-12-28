@@ -458,21 +458,27 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
     }
 
     fn observe_path(&mut self, path: &'a ast::Expr) -> Sym<'a, M> {
-        let sym = match &path.kind {
-            K::Name(sym) => *sym,
-            K::SelfType => match self.impls.last() {
-                Some(ctx) => ctx.target.sym,
-                None => return M::Observer::NOTHING,
-            },
-            K::Path { base, name } => {
-                let base_id = self.observe_path(base);
-                let self_base = matches!(base.kind, K::SelfType);
-                return self.observer.member(base_id, self_base, *name);
-            }
-            _ => return M::Observer::NOTHING,
+        let mut members = Vec::new();
+        let mut base = path;
+        while let K::Path { base: lhs, name } = &base.kind {
+            members.push(*name);
+            base = lhs;
+        }
+        let sym = match base.kind {
+            K::Name(sym) => Some(sym),
+            K::SelfType => self.impls.last().map(|ctx| ctx.target.sym),
+            _ => None,
         };
-        let id = self.observed_value(sym);
-        self.observer.reference(path.span, id);
+        let mut id = M::Observer::NOTHING;
+        if let Some(sym) = sym {
+            id = self.observed_value(sym);
+            self.observer.reference(base.span, id);
+        }
+        let mut self_base = matches!(base.kind, K::SelfType);
+        for name in members.into_iter().rev() {
+            id = self.observer.member(id, self_base, name);
+            self_base = false;
+        }
         id
     }
 

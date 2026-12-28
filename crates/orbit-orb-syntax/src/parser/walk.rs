@@ -19,8 +19,8 @@
 //! ```
 //!
 //! Such a method says what to parse [`Next`], and must be the last thing its caller does.
-//! Types and patterns hold no expressions, so they have loops of their own (`type_of`,
-//! `pattern`) and are parsed by the time those return.
+//! Types and patterns hold no expressions, so `type_of` (a loop of its own) and `pattern` (whose
+//! depth is limited) have parsed them when they return.
 //!
 //! The constructs that parsing can resume in after an error (a block, an `impl`, a `match`, a
 //! template) stay on the stack, as tasks of their own, while their statements, members, arms
@@ -182,7 +182,8 @@ impl<'a> Parser<'a> {
     }
 
     #[cold]
-    pub(super) fn too_deep(&self) -> Diagnostic {
+    pub(super) fn too_deep(&mut self) -> Diagnostic {
+        self.gave_up = true;
         self.error(self.tok.span, "expression or block nested too deeply")
     }
 
@@ -236,7 +237,7 @@ impl<'a> Parser<'a> {
     /// the innermost construct that can.
     #[cold]
     fn resume(&mut self, mut d: Diagnostic) -> PResult<Next> {
-        if !self.recover {
+        if !self.recover || self.gave_up {
             return Err(d);
         }
         loop {
