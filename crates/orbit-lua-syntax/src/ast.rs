@@ -206,39 +206,6 @@ impl Expr {
     }
 }
 
-impl ExprKind {
-    /// [`Expr::chain_lhs`], taken out; the rest of the link is dropped.
-    fn into_chain_lhs(self) -> Option<Box<Expr>> {
-        match self {
-            ExprKind::Index { obj, .. } | ExprKind::Method { obj, .. } => Some(obj),
-            ExprKind::Call { callee, .. } => Some(callee),
-            ExprKind::Binary { lhs, .. } => Some(lhs),
-            _ => None,
-        }
-    }
-}
-
-/// How many links a chain has before dropping it takes a loop.
-const SHORT_CHAIN: usize = 16;
-
-impl Drop for Expr {
-    /// Drops a long chain's links one at a time, as [`Expr::chain_lhs`] explains. A short one
-    /// drops as usual, which is cheaper.
-    fn drop(&mut self) {
-        let mut link: &Expr = self;
-        for _ in 0..SHORT_CHAIN {
-            match link.chain_lhs() {
-                Some(lhs) => link = lhs,
-                None => return,
-            }
-        }
-        let mut kind = std::mem::replace(&mut self.kind, ExprKind::Nil);
-        while let Some(mut lhs) = kind.into_chain_lhs() {
-            kind = std::mem::replace(&mut lhs.kind, ExprKind::Nil);
-        }
-    }
-}
-
 #[derive(Debug)]
 pub enum ExprKind {
     Nil,
@@ -394,6 +361,177 @@ impl UnOp {
             UnOp::Not => "not",
             UnOp::Len => "#",
             UnOp::BNot => "~",
+        }
+    }
+}
+
+// ---- dropping ---------------------------------------------------------------------------------
+//
+// A tree is as deep as the source nests, so dropping it must not recurse: a node's `Drop` first
+// moves everything below it that has parts of its own into a list, and takes those apart one at a
+// time. The nodes left in place have only leaves below them.
+
+impl Drop for Expr {
+    fn drop(&mut self) {
+        if !self.kind.is_leaf() {
+            let mut parts = Parts::default();
+            parts.of_expr(self);
+            parts.drop_all();
+        }
+    }
+}
+
+impl Drop for Block {
+    fn drop(&mut self) {
+        let mut parts = Parts::default();
+        parts.of_block(self);
+        parts.drop_all();
+    }
+}
+
+impl ExprKind {
+    fn is_leaf(&self) -> bool {
+        matches!(
+            self,
+            ExprKind::Nil
+                | ExprKind::True
+                | ExprKind::False
+                | ExprKind::Int(_)
+                | ExprKind::Float(_)
+                | ExprKind::Str(_)
+                | ExprKind::Vararg
+                | ExprKind::Name(_)
+                | ExprKind::Error
+        )
+    }
+}
+
+/// Parts of a tree being dropped.
+#[derive(Default)]
+struct Parts {
+    exprs: Vec<Expr>,
+    blocks: Vec<Block>,
+}
+
+impl Parts {
+    fn drop_all(&mut self) {
+        loop {
+            if let Some(mut e) = self.exprs.pop() {
+                self.of_expr(&mut e);
+            } else if let Some(mut b) = self.blocks.pop() {
+                self.of_block(&mut b);
+            } else {
+                return;
+            }
+        }
+    }
+
+    fn take(&mut self, e: &mut Expr) {
+        if !e.kind.is_leaf() {
+            let kind = std::mem::replace(&mut e.kind, ExprKind::Nil);
+            self.exprs.push(Expr { kind, span: e.span });
+        }
+    }
+
+    fn take_all(&mut self, exprs: &mut [Expr]) {
+        exprs.iter_mut().for_each(|e| self.take(e));
+    }
+
+    fn take_block(&mut self, b: &mut Block) {
+        if !b.stmts.is_empty() || b.ret.is_some() {
+            self.blocks.push(Block {
+                stmts: std::mem::take(&mut b.stmts),
+                ret: b.ret.take(),
+                span: b.span,
+            });
+        }
+    }
+
+    fn of_expr(&mut self, e: &mut Expr) {
+        match &mut e.kind {
+            ExprKind::Index { obj: a, key: b } | ExprKind::Binary { lhs: a, rhs: b, .. } => {
+                self.take(a);
+                self.take(b);
+            }
+            ExprKind::Call {
+                callee: e, args, ..
+            }
+            | ExprKind::Method { obj: e, args, .. } => {
+                self.take(e);
+                self.take_all(args);
+            }
+            ExprKind::Function(f) => self.take_block(&mut f.body),
+            ExprKind::Table(fields) => {
+                for field in fields {
+                    match field {
+                        Field::Positional(v) | Field::Named(_, v) => self.take(v),
+                        Field::Keyed(k, v) => {
+                            self.take(k);
+                            self.take(v);
+                        }
+                    }
+                }
+            }
+            ExprKind::Unary { expr, .. } | ExprKind::Paren(expr) => self.take(expr),
+            _ => {}
+        }
+    }
+
+    fn of_block(&mut self, b: &mut Block) {
+        for s in &mut b.stmts {
+            match &mut s.kind {
+                StmtKind::Local { values, .. } | StmtKind::Global { values, .. } => {
+                    self.take_all(values)
+                }
+                StmtKind::Assign { targets, values } => {
+                    self.take_all(targets);
+                    self.take_all(values);
+                }
+                StmtKind::Call(e) => self.take(e),
+                StmtKind::Do(body) => self.take_block(body),
+                StmtKind::While { cond: e, body } | StmtKind::Repeat { body, until: e } => {
+                    self.take(e);
+                    self.take_block(body);
+                }
+                StmtKind::If { arms, else_ } => {
+                    for (cond, body) in arms {
+                        self.take(cond);
+                        self.take_block(body);
+                    }
+                    if let Some(body) = else_ {
+                        self.take_block(body);
+                    }
+                }
+                StmtKind::NumericFor {
+                    start,
+                    limit,
+                    step,
+                    body,
+                    ..
+                } => {
+                    self.take(start);
+                    self.take(limit);
+                    if let Some(step) = step {
+                        self.take(step);
+                    }
+                    self.take_block(body);
+                }
+                StmtKind::GenericFor { exprs, body, .. } => {
+                    self.take_all(exprs);
+                    self.take_block(body);
+                }
+                StmtKind::Function { func, .. }
+                | StmtKind::LocalFunction { func, .. }
+                | StmtKind::GlobalFunction { func, .. } => self.take_block(&mut func.body),
+                StmtKind::Break
+                | StmtKind::Goto(_)
+                | StmtKind::Label(_)
+                | StmtKind::GlobalAll { .. }
+                | StmtKind::Error => {}
+            }
+        }
+        if let Some(ret) = &mut b.ret {
+            self.take_all(&mut ret.values);
         }
     }
 }

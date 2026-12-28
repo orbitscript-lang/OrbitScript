@@ -9,6 +9,7 @@ mod disasm;
 mod expr;
 mod func;
 mod stmt;
+mod walk;
 
 use std::collections::VecDeque;
 use std::fmt;

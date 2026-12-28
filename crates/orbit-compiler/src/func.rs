@@ -11,7 +11,8 @@ use orbit_hir::{
 };
 
 use crate::CompileError;
-use crate::consts::ConstVal;
+use crate::consts::{self, ConstVal};
+use crate::walk::Task;
 
 pub(crate) type Result<T> = std::result::Result<T, CompileError>;
 
@@ -98,6 +99,8 @@ pub(crate) struct FuncState<'a> {
     pub f: &'a Function,
     /// `<const>` values of every function's locals, for folding captured constants too.
     pub const_locals: &'a [Vec<Option<ConstVal>>],
+    /// The constant value of each operator expression that has one ([`consts::operators`]).
+    pub folded: Vec<Option<ConstVal>>,
     /// The capture that always holds the running closure, if any (see [`self_capture`]).
     pub self_capture: Option<CaptureId>,
 
@@ -158,11 +161,15 @@ pub(crate) struct FuncState<'a> {
     /// when each loop started.
     pub loops: Vec<(Label, usize)>,
 
-    // Long chains (see `expr::CHAIN_DEPTH`).
-    /// How many chain links `expr_to` is compiling, one inside the other.
-    pub(crate) chain_depth: u32,
-    /// The operand `chain_to` computed for the link it compiles next.
-    pub(crate) ready: Option<crate::expr::Ready>,
+    // The walk (see `walk.rs`).
+    /// What is left to do, the next task last.
+    pub(crate) tasks: Vec<Task<'a>>,
+    /// Where the value of the last expression evaluated came from.
+    pub(crate) last_origin: Option<Origin>,
+    /// How many values the last expression list left (`None`: only known at run time).
+    pub(crate) last_count: Option<usize>,
+    /// The registers of the locals the multiple assignment being compiled assigns.
+    pub(crate) assigned: Vec<u8>,
 }
 
 /// A goto's `Close` placeholder (its pc) and the to-be-closed locals open at the goto.
@@ -228,8 +235,11 @@ impl<'a> FuncState<'a> {
             labels: Vec::new(),
             goto_targets: vec![GotoTarget::default(); f.labels.len()],
             loops: Vec::new(),
-            chain_depth: 0,
-            ready: None,
+            tasks: Vec::new(),
+            last_origin: None,
+            last_count: None,
+            assigned: Vec::new(),
+            folded: Vec::new(),
         }
     }
 
@@ -259,8 +269,14 @@ impl<'a> FuncState<'a> {
                 self.declare(t, r)?;
             }
         }
+        self.folded = consts::operators(f, |kind| match *kind {
+            ExprKind::Local(l) => self.const_local(l),
+            ExprKind::Capture(c) => self.capture_const(c),
+            _ => None,
+        });
         let prologue = self.code.len();
-        self.block_stmts(f.body)?;
+        self.tasks.push(Task::Stmts(f.body, 0));
+        self.run()?;
         self.prologue_lines(prologue);
         let body = f.block(f.body);
         let ends_in_return = body
@@ -626,7 +642,7 @@ impl<'a> FuncState<'a> {
 
     // ---- registers ----
 
-    /// Runs `f`, then frees the registers it allocated.
+    /// Runs `f`, which evaluates no expression, then frees the registers it allocated.
     // Always inlined: left out of line, compiling runs about 0.1% more instructions.
     #[inline(always)]
     pub fn with_temps<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
@@ -805,9 +821,7 @@ impl<'a> FuncState<'a> {
     /// fresh cell holding the value; a `<const>` with a compile-time value needs nothing.
     pub fn declare(&mut self, l: LocalId, r: u8) -> Result<()> {
         let local = self.f.local(l);
-        let slot = if let Some(v) =
-            self.const_locals[self.id.index()][l.index()].filter(|_| !local.captured)
-        {
+        let slot = if let Some(v) = self.const_local(l) {
             Slot::Const(v)
         } else if local.captured {
             let cell = self.free_cell;
@@ -829,6 +843,11 @@ impl<'a> FuncState<'a> {
         self.slots[l.index()] = slot;
         self.push_scope(l, slot);
         Ok(())
+    }
+
+    /// Local `l`'s compile-time value, if it needs no register or cell for having one.
+    fn const_local(&self, l: LocalId) -> Option<ConstVal> {
+        self.const_locals[self.id.index()][l.index()].filter(|_| !self.f.local(l).captured)
     }
 
     /// Records `l` as declared in the current scope with `slot` (for scope exit and the
