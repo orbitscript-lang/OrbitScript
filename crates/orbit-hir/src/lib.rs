@@ -14,7 +14,6 @@ mod hash;
 mod ids;
 mod print;
 mod source;
-mod stack;
 mod strings;
 mod verify;
 
@@ -26,7 +25,6 @@ pub use verify::{VerifyError, verify, verify_lowered};
 pub use hash::{HashSeed, SeededHasher, SeededMap, SeededSet};
 pub use ids::{BlockId, CaptureId, ExprId, FuncId, LabelId, LocalId, StmtId, StrId, TypeId};
 pub use source::{Language, SourceInfo, Span};
-pub use stack::StackFloor;
 pub use strings::StringPool;
 
 /// A whole compilation unit: one source file (or `load` string) and every function in it.

@@ -117,24 +117,13 @@ impl LuaError {
 /// Compiles source text into an unlinked chunk, for `load`, `loadfile`,
 /// `dofile` and `require`. `chunk_name` is the name messages use
 /// (`script.lua` in `script.lua:3:`); an error is the complete message.
+/// `hash_seed` is the isolate's, for the compiler's own hash maps, so that
+/// an isolate with a fixed seed compiles the same way every run.
 /// The embedder installs it with [`host::Host::set_compilers`] (`orbit::Isolate`
 /// installs both front ends), so the VM and the libraries don't depend on a
 /// front end and a host can leave the compilers out.
 pub(crate) type CompileFn =
-    fn(src: &[u8], chunk_name: &str, limits: CompileLimits) -> Result<op::UnlinkedChunk, String>;
-
-/// What a compiler needs to know about the isolate it compiles for
-/// ([`Vm::compile_limits`]).
-#[derive(Debug, Clone, Copy)]
-pub struct CompileLimits {
-    /// The isolate's hash seed, for the compiler's own hash maps, so that
-    /// an isolate with a fixed seed compiles the same way every run.
-    pub hash_seed: u64,
-    /// The lowest address the native stack may reach: a compiler recurses
-    /// as deep as the source nests, and gives an error rather than go
-    /// past it.
-    pub stack_floor: usize,
-}
+    fn(src: &[u8], chunk_name: &str, hash_seed: u64) -> Result<op::UnlinkedChunk, String>;
 
 /// Configurable limits.
 #[derive(Debug, Clone, Copy)]
@@ -866,11 +855,10 @@ impl Vm {
         l.stack_floor = stack_here().saturating_sub(l.native_stack);
     }
 
-    /// Let calls back into the interpreter, and compiling source text, use
-    /// at most `bytes` of native stack below the host's outermost call
-    /// ([`DEFAULT_NATIVE_STACK`] unless set). Past it, the call that would
-    /// go deeper raises `C stack overflow`, as the 200-level limit does,
-    /// and the source text gets the error for too many syntax levels. The thread running the VM
+    /// Let calls back into the interpreter use at most `bytes` of native
+    /// stack below the host's outermost call ([`DEFAULT_NATIVE_STACK`]
+    /// unless set). Past it, the call that would go deeper raises `C stack
+    /// overflow`, as the 200-level limit does. The thread running the VM
     /// needs this much stack, plus what the host itself uses, plus a
     /// margin for the deepest single call.
     pub fn set_native_stack_limit(&mut self, bytes: usize) {
@@ -1070,19 +1058,6 @@ impl Vm {
     /// which its compilers use for their maps too.
     pub fn hash_seed(&self) -> u64 {
         self.heap.seed()
-    }
-
-    /// The limits a compiler called from here keeps to.
-    pub fn compile_limits(&mut self) -> CompileLimits {
-        if self.rt.stack.frames.is_empty() {
-            // The host compiles before it calls anything: the budget
-            // counts from here.
-            self.mark_stack_base();
-        }
-        CompileLimits {
-            hash_seed: self.hash_seed(),
-            stack_floor: self.rt.host.limits.stack_floor,
-        }
     }
 
     /// A border of `t`, as the `#` operator gives without metamethods.

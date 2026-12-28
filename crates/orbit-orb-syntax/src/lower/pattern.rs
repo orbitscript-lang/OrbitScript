@@ -177,7 +177,6 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
         a: &Access,
     ) -> LResult<Option<ExprId>> {
         let span = pat.span;
-        self.check_stack(span)?;
         match &pat.kind {
             ast::PatKind::Wild | ast::PatKind::Bind { .. } => Ok(None),
             ast::PatKind::Lit(lit) => {
@@ -370,7 +369,6 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
         a: &Access,
         out: &mut Vec<Bind>,
     ) -> LResult<()> {
-        self.check_stack(pat.span)?;
         match &pat.kind {
             ast::PatKind::Bind { name, mutable } => {
                 if out.iter().any(|b| b.0.sym == name.sym) {

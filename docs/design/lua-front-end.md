@@ -61,7 +61,6 @@ Recursive descent for statements, precedence climbing for expressions.
 - `return` must be the last statement of a block (`<eof> expected near 'print'` otherwise).
 - Checks that need only the syntax happen here, so their messages point where the reference's do: `break` outside a loop, `...` outside a vararg function, attribute names, and more than 200 locals in scope at once in one function.
 - **Nesting depth** is limited (200 levels of nested blocks, expressions and function bodies by default, `ParseOptions::max_depth`) so deeply nested input can't overflow the Rust stack. The reference reports this as a run-time "C stack overflow"; we report `chunk has too many syntax levels` at compile time.
-  On a thread with a small stack the levels may not all fit, so an isolate also passes down how far its native stack budget (`Config::native_stack_limit`) lets the stack grow (`orbit_hir::StackFloor`). Parsing, lowering and compiling each compare the stack pointer with that floor at every level, in both front ends, and give the same error past it. Checking the bytes actually used, rather than a lower level count, accepts about four times as many levels of cheap constructs (`a[a[...]]`) as of expensive ones (nested OrbitScript functions) in the same stack. It costs about 0.5% of the instructions compiling takes.
 - `ParseOptions::skip_comment_line` skips a first line starting with `#`, as the standalone interpreter does for script files.
 
 Two more options exist for tools, and `load` uses neither:

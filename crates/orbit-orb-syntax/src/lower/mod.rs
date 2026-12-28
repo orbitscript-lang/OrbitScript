@@ -20,13 +20,10 @@ mod pattern;
 mod template;
 
 use orbit_hir as hir;
-use orbit_hir::{
-    BlockId, ExprId, FuncId, FunctionName, LabelId, LocalId, LocalKind, Span, StackFloor, StrId,
-};
+use orbit_hir::{BlockId, ExprId, FuncId, FunctionName, LabelId, LocalId, LocalKind, Span, StrId};
 
 use crate::ast::{self, Ast};
 use crate::code::{self, Code};
-use crate::parser::TOO_DEEP;
 use mode::{Check, Compile, Continue, Mode, Reporter, Sym};
 use observe::{Assign, LetDef, Local, Nothing, Observer, TypeNames};
 use orbit_hir::Diagnostic;
@@ -36,18 +33,13 @@ use orbit_hir::Diagnostic;
 /// This is the compiler's entry: the chunk takes over the tree's string pool and line table,
 /// so nothing is copied.
 pub fn lower(ast: Ast) -> Result<hir::Chunk, Diagnostic> {
-    lower_within(ast, StackFloor::NONE)
-}
-
-/// [`lower`], giving an error instead of taking the native stack past `stack_floor`.
-pub(crate) fn lower_within(ast: Ast, stack_floor: StackFloor) -> Result<hir::Chunk, Diagnostic> {
     let Ast {
         body,
         strings,
         source,
         ..
     } = ast;
-    let (chunk, _, _) = lower_module::<Compile>(&body, strings, source, Nothing, stack_floor)?;
+    let (chunk, _, _) = lower_module::<Compile>(&body, strings, source, Nothing)?;
     Ok(chunk)
 }
 
@@ -64,7 +56,7 @@ pub fn lower_collecting(ast: &Ast) -> Vec<Diagnostic> {
 /// the way (see [`observe`]). Gives the errors and the observer back.
 pub fn lower_observed<'a, O: Observer<'a>>(ast: &'a Ast, observer: O) -> (Vec<Diagnostic>, O) {
     let (strings, source) = (ast.strings.clone(), ast.source.clone());
-    match lower_module::<Check<O>>(&ast.body, strings, source, observer, StackFloor::NONE) {
+    match lower_module::<Check<O>>(&ast.body, strings, source, observer) {
         Ok((_, collected, observer)) => (collected.found, observer),
         Err(_) => unreachable!("collecting lowering recovers from every error"),
     }
@@ -77,7 +69,6 @@ fn lower_module<'a, M: Mode<'a>>(
     mut strings: hir::StringPool,
     source: hir::SourceInfo,
     observer: M::Observer,
-    stack_floor: StackFloor,
 ) -> Result<(hir::Chunk, M::Reporter, M::Observer), Diagnostic> {
     let syms = Syms::new(&mut strings);
     let mut lx = Lowerer::<M> {
@@ -95,7 +86,6 @@ fn lower_module<'a, M: Mode<'a>>(
         exports: None,
         scope_meta: None,
         generics: Vec::new(),
-        stack_floor,
     };
     let span = body.span;
     let main = lx.begin_function(FunctionName::Main, span);
@@ -314,7 +304,6 @@ struct Lowerer<'a, M: Mode<'a>> {
     /// Type parameters in scope: of the `fn` items and `impl` blocks being lowered, and for
     /// an observer also of the struct, enum or alias whose types it is reading.
     generics: Vec<(StrId, Sym<'a, M>)>,
-    stack_floor: StackFloor,
 }
 
 type LResult<T> = Result<T, Diagnostic>;
@@ -397,24 +386,6 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
         let line = self.chunk.source.line_of(span.start);
         self.reporter
             .report(Diagnostic::error(span, line, code, message))
-    }
-
-    /// Checked by the functions every level of nesting goes through: `unchained`,
-    /// [`Lowerer::stmt`], `pattern_test` and `pattern_binds`. Not a [`Lowerer::report`]: going
-    /// on would only go deeper.
-    #[inline]
-    fn check_stack(&self, span: Span) -> LResult<()> {
-        if self.stack_floor.reached() {
-            return Err(self.too_deep(span));
-        }
-        Ok(())
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn too_deep(&self, span: Span) -> Diagnostic {
-        let line = self.chunk.source.line_of(span.start);
-        Diagnostic::error(span, line, code::SYNTAX, TOO_DEEP)
     }
 
     /// Reports an `Error` node, which only an error-recovering parse makes. The parser said
@@ -1072,7 +1043,6 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
     // ---- statements ---------------------------------------------------------------------------
 
     fn stmt(&mut self, s: &'a ast::Stmt, out: &mut Vec<hir::StmtId>) -> LResult<()> {
-        self.check_stack(s.span)?;
         match &s.kind {
             ast::StmtKind::Let {
                 scope,

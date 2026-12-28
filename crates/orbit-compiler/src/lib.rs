@@ -14,7 +14,7 @@ use std::collections::VecDeque;
 use std::fmt;
 
 use orbit_bytecode::{CaptureSource, UnlinkedChunk, UnlinkedProto};
-use orbit_hir::{CaptureFrom, Chunk, SeededMap, StackFloor, StmtKind};
+use orbit_hir::{CaptureFrom, Chunk, SeededMap, StmtKind};
 
 pub use disasm::disassemble;
 
@@ -42,14 +42,6 @@ impl std::error::Error for CompileError {}
 ///
 /// `protos[0]` of the result is the main function, and every prototype comes after its parent.
 pub fn compile(chunk: &Chunk) -> Result<UnlinkedChunk, CompileError> {
-    compile_within(chunk, StackFloor::NONE)
-}
-
-/// [`compile`], giving an error instead of taking the native stack past `stack_floor`.
-pub fn compile_within(
-    chunk: &Chunk,
-    stack_floor: StackFloor,
-) -> Result<UnlinkedChunk, CompileError> {
     debug_assert!(
         orbit_hir::verify(chunk).is_ok(),
         "{:?}",
@@ -66,7 +58,7 @@ pub fn compile_within(
         .collect();
     let mut queue = VecDeque::from([(Chunk::MAIN, 0usize, main_captures, None)]);
     while let Some((id, index, captures, self_local)) = queue.pop_front() {
-        let out = func::FuncState::new(chunk, id, &consts, self_local, stack_floor).compile()?;
+        let out = func::FuncState::new(chunk, id, &consts, self_local).compile()?;
         let mut proto = out.proto;
         proto.captures = captures;
         // The local each `local function` statement defines, found in one pass so a
