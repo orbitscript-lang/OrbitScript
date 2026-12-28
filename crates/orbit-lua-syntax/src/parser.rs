@@ -18,8 +18,8 @@ use orbit_lua_version::LUA;
 /// Parser settings.
 #[derive(Clone, Debug)]
 pub struct ParseOptions {
-    /// Maximum nesting of blocks and expressions, so deeply nested input can't overflow the Rust
-    /// stack. The reference allows about 200 levels.
+    /// Maximum nesting of blocks and expressions. The reference allows about 200 levels, and a
+    /// tool whose own passes recurse over the tree needs a limit; the compiler doesn't.
     pub max_depth: u32,
     /// Skip a first line starting with `#`, as the standalone interpreter does for script files.
     pub skip_comment_line: bool,
@@ -723,9 +723,9 @@ impl Parser<'_> {
         match self.frames.pop() {
             None => Ok(Next::Done(body)),
             Some(Frame::Do { line }) => self.do_end(line, body),
-            Some(Frame::WhileBody { line, cond }) => self.while_end(line, cond, body),
+            Some(Frame::WhileBody { line, cond }) => self.while_end(line, *cond, body),
             Some(Frame::RepeatBody { line }) => self.repeat_until(line, body),
-            Some(Frame::IfArm { line, arms, cond }) => self.if_arm_end(line, arms, cond, body),
+            Some(Frame::IfArm { line, arms, cond }) => self.if_arm_end(line, arms, *cond, body),
             Some(Frame::Else { line, arms }) => self.if_end(line, arms, Some(body)),
             Some(Frame::ForBody(head)) => self.for_end(*head, body),
             Some(Frame::Function(func)) => self.func_end(*func, body),
@@ -842,10 +842,10 @@ impl Parser<'_> {
         self.loop_body(Frame::WhileBody { line, cond })
     }
 
-    fn while_end(&mut self, line: u32, cond: Box<Expr>, body: Block) -> PResult<Next> {
+    fn while_end(&mut self, line: u32, cond: Expr, body: Block) -> PResult<Next> {
         self.func().loops -= 1;
         self.expect_match(TokenKind::Keyword(Keyword::End), "while", line)?;
-        self.end_stmt(StmtKind::While { cond: *cond, body })
+        self.end_stmt(StmtKind::While { cond, body })
     }
 
     // `repeat ... until cond`.
@@ -877,10 +877,10 @@ impl Parser<'_> {
         &mut self,
         line: u32,
         mut arms: Vec<(Expr, Block)>,
-        cond: Box<Expr>,
+        cond: Expr,
         body: Block,
     ) -> PResult<Next> {
-        arms.push((*cond, body));
+        arms.push((cond, body));
         match self.tok.kind {
             TokenKind::Keyword(Keyword::Elseif) => self.if_cond(line, arms),
             TokenKind::Keyword(Keyword::Else) => {

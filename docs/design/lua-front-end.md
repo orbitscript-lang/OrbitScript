@@ -54,13 +54,13 @@ pub enum TokenKind {
 
 ## Parser
 
-Recursive descent for statements, precedence climbing for expressions.
+A recursive descent grammar with precedence climbing for expressions, run by a loop: what comes after a nested construct waits as a `Frame` on a heap-allocated stack instead of as a call on the native one (`Parser::run`). Code nested however deeply can't overflow the stack.
 
 - Binary operators follow the manual's precedence table: `or` < `and` < comparison < `|` < `~` < `&` < shift < `..` (right) < additive < multiplicative < unary < `^` (right).
 - **Statements that start with an expression** (`a.b = 1`, `f(x)`) parse a suffixed expression first. If `=` or `,` follows, it is an assignment and every target must be a name or an index (`syntax error near '='` otherwise, as the reference says for `f() = 1`); if not, it must be a call.
 - `return` must be the last statement of a block (`<eof> expected near 'print'` otherwise).
 - Checks that need only the syntax happen here, so their messages point where the reference's do: `break` outside a loop, `...` outside a vararg function, attribute names, and more than 200 locals in scope at once in one function.
-- **Nesting depth** is limited (200 levels of nested blocks, expressions and function bodies by default, `ParseOptions::max_depth`) so deeply nested input can't overflow the Rust stack. The reference reports this as a run-time "C stack overflow"; we report `chunk has too many syntax levels` at compile time.
+- **Nesting depth** is limited (200 levels of nested blocks, expressions and function bodies by default, `ParseOptions::max_depth`) because the reference's is, and the official test suite checks that 500 levels fail. Nothing in the parser, lowering or compiler needs the limit. The reference reports this as a run-time "C stack overflow"; we report `chunk has too many syntax levels` at compile time.
 - `ParseOptions::skip_comment_line` skips a first line starting with `#`, as the standalone interpreter does for script files.
 
 Two more options exist for tools, and `load` uses neither:
@@ -105,7 +105,7 @@ Messages follow the reference's format and wording:
 
 ## AST
 
-An ordinary tree of enums, boxed where recursive. It is short-lived (dropped after lowering), so simplicity wins over layout; the HIR is where flat storage pays off.
+An ordinary tree of enums, boxed where recursive. It is short-lived (dropped after lowering), so simplicity wins over layout; the HIR is where flat storage pays off. Dropping a tree recurses, so nodes go through `orbit_hir::drop_nested`, which puts off what is nested too deeply.
 
 ```rust
 pub struct Block { pub stmts: Vec<Stmt>, pub ret: Option<Return>, pub span: Span }
@@ -132,7 +132,7 @@ Expressions mirror the grammar: literals, `...`, names, indexing, calls and meth
 
 ## Lowering
 
-Lowering walks the AST once and builds one `hir::Function` per function body.
+Lowering walks the AST once and builds one `hir::Function` per function body. The walk is a loop over a stack of tasks, like the parser's.
 
 **Scopes.** Each function has a stack of scopes. A name resolves to the innermost local with that name in the current function; failing that, in each enclosing function outward; failing that, it is a global (subject to `global` declarations, below).
 
@@ -203,6 +203,6 @@ Every stage is a pure function over owned data: `parse` gives an `Ast`, `lower` 
 ## Testing
 
 - `tests/parse.rs` and `tests/lower.rs`: each lexer rule, grammar production, resolver rule and message.
-- `tests/recover.rs`: the token-deletion sweep above; `tests/nesting.rs`: deep nesting gives an error, never a stack overflow.
+- `tests/recover.rs`: the token-deletion sweep above; `tests/nesting.rs`: deep nesting gives an error, and with the limit lifted, a chunk, on a small stack.
 - Golden dumps (`orbitc --ast`, `orbitc --hir`) of small programs, reviewed as text.
 - Differential tests against the reference: `load` of valid and invalid snippets must agree on success and, on failure, on the message, and the parser mutation fuzz over the official suite and the compatibility corpus compares compile errors with `lua5.5`.

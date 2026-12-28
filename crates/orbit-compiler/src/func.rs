@@ -600,7 +600,7 @@ impl<'a> FuncState<'a> {
         // A generic `for`'s closing value has no name; lua5.5 calls it `(for state)`.
         let origin = self
             .local_origin(l)
-            .or_else(|| Some(Origin::Local(Name::Text("(for state)"))));
+            .or(Some(Origin::Local(Name::Text("(for state)"))));
         self.origin(pc, 0, origin);
         self.tbc.push((l, r));
     }
