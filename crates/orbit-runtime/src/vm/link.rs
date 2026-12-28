@@ -4,7 +4,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::object::string::MAX_SHORT;
-use crate::object::{Cell, Closure, FieldCache, Gc, LuaHeap, LuaStr, Proto, ProtoCode, Value};
+use crate::object::{
+    Cell, Closure, FieldCache, Gc, HashSeed, LuaHeap, LuaStr, Proto, ProtoCode, Value,
+};
 use orbit_bytecode::{CaptureSource, Constant, Op, UnlinkedChunk};
 
 use crate::vm::{Vm, VmState};
@@ -46,7 +48,8 @@ pub(crate) fn link(
         let mut linked: Vec<Option<Gc<Proto>>> = vec![None; n];
         // Equal long-string constants share one string across the chunk's functions, as in
         // lua5.5 (`string.format("%p")` shows it). Short strings are interned anyway.
-        let mut long_strs: HashMap<&[u8], Gc<LuaStr>> = HashMap::new();
+        let mut long_strs: HashMap<&[u8], Gc<LuaStr>, HashSeed> =
+            HashMap::with_hasher(HashSeed::of(heap));
         for i in (0..n).rev() {
             let u = &chunk.protos[i];
             let consts: Vec<Value> = u
