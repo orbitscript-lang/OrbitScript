@@ -34,92 +34,78 @@ pub(crate) fn const_locals(chunk: &Chunk) -> Vec<Vec<Option<ConstVal>>> {
         .functions
         .iter()
         .map(|f| {
-            let mut values = vec![None; f.locals.len()];
-            // A const initialiser can refer to earlier consts; iterate to a fixpoint.
-            loop {
-                let mut changed = false;
-                for s in &f.stmts {
-                    let StmtKind::Let {
-                        locals,
-                        values: init,
-                    } = &s.kind
-                    else {
-                        continue;
-                    };
-                    for (i, &l) in locals.iter().enumerate() {
-                        let local = &f.locals[l.index()];
-                        if local.kind != LocalKind::Const
-                            || local.reassigned
-                            || values[l.index()].is_some()
-                        {
-                            continue;
-                        }
-                        // Only a value that lines up with its own expression counts: a local
-                        // filled from a multi-value call is not constant.
-                        let Some(&e) = init.items.get(i) else {
-                            continue;
-                        };
-                        if let Some(v) = fold(f, &values, e) {
-                            values[l.index()] = Some(v);
-                            changed = true;
-                        }
+            // Only a value that lines up with its own expression counts: a local filled from a
+            // multi-value call is not constant.
+            let mut inits = vec![None; f.locals.len()];
+            let mut any = false;
+            for s in &f.stmts {
+                let StmtKind::Let { locals, values } = &s.kind else {
+                    continue;
+                };
+                for (&l, &e) in locals.iter().zip(&values.items) {
+                    let local = f.local(l);
+                    if local.kind == LocalKind::Const && !local.reassigned {
+                        inits[l.index()] = Some(e);
+                        any = true;
                     }
                 }
-                if !changed {
-                    break values;
-                }
             }
+            if !any {
+                return vec![None; f.locals.len()];
+            }
+            // An expression comes after its operands, and after the constants it reads.
+            let mut values: Vec<Option<ConstVal>> = vec![None; f.exprs.len()];
+            for (i, e) in f.exprs.iter().enumerate() {
+                values[i] = match e.kind {
+                    ExprKind::Local(l) => inits[l.index()].and_then(|init| values[init.index()]),
+                    _ => fold(&e.kind, |operand| values[operand.index()]),
+                };
+            }
+            let value = |init: &Option<ExprId>| init.and_then(|init| values[init.index()]);
+            inits.iter().map(value).collect()
         })
         .collect()
 }
 
-/// The constant value of `e`, if it has one, given the known `<const>` locals of `f`.
-pub(crate) fn fold(f: &Function, locals: &[Option<ConstVal>], e: ExprId) -> Option<ConstVal> {
-    match &f.expr(e).kind {
-        ExprKind::Nil => Some(ConstVal::Nil),
-        ExprKind::Bool(b) => Some(ConstVal::Bool(*b)),
-        ExprKind::Int(i) => Some(ConstVal::Int(*i)),
-        ExprKind::Float(x) => Some(ConstVal::Float(*x)),
-        ExprKind::Str(s) => Some(ConstVal::Str(*s)),
-        ExprKind::Local(l) => locals.get(l.index()).copied().flatten(),
-        ExprKind::Binary { .. } => fold_chain(
-            e,
-            |e| match f.expr(e).kind {
-                ExprKind::Binary { op, lhs, rhs } => Some((op, lhs, rhs)),
-                _ => None,
-            },
-            |e| fold(f, locals, e),
-        ),
-        ExprKind::Unary { op, expr } => fold_unary(*op, fold(f, locals, *expr)?),
-        _ => None,
-    }
-}
-
-/// Folds a chain of binary operators (`a + b + c`) starting at `e`, left to right, in a loop:
-/// such a chain is a tree as deep as it is long. `link` gives a link's operator and operands
-/// (`None` past the chain's first operand), `fold` the value of anything else.
-pub(crate) fn fold_chain(
-    e: ExprId,
-    link: impl Fn(ExprId) -> Option<(BinOp, ExprId, ExprId)>,
-    fold: impl Fn(ExprId) -> Option<ConstVal>,
-) -> Option<ConstVal> {
-    // Most chains are one link long, and need no list.
-    if let Some((op, lhs, rhs)) = link(e) {
-        if link(lhs).is_none() {
-            return fold_arith(op, fold(lhs)?, fold(rhs)?);
+/// The constant value of each of `f`'s operators whose operands are constant, given the value of
+/// a local or a capture. An expression comes after its operands in [`Function::exprs`], so one
+/// pass over them is enough, however deep they nest.
+pub(crate) fn operators(
+    f: &Function,
+    variable: impl Fn(&ExprKind) -> Option<ConstVal>,
+) -> Vec<Option<ConstVal>> {
+    let mut values = vec![None; f.exprs.len()];
+    for (i, e) in f.exprs.iter().enumerate() {
+        if matches!(e.kind, ExprKind::Binary { .. } | ExprKind::Unary { .. }) {
+            values[i] = fold(&e.kind, |e| {
+                let kind = &f.expr(e).kind;
+                values[e.index()]
+                    .or_else(|| literal(kind))
+                    .or_else(|| variable(kind))
+            });
         }
     }
-    let mut links = Vec::new();
-    let mut first = e;
-    while let Some((op, lhs, rhs)) = link(first) {
-        links.push((op, rhs));
-        first = lhs;
+    values
+}
+
+pub(crate) fn literal(kind: &ExprKind) -> Option<ConstVal> {
+    Some(match *kind {
+        ExprKind::Nil => ConstVal::Nil,
+        ExprKind::Bool(b) => ConstVal::Bool(b),
+        ExprKind::Int(i) => ConstVal::Int(i),
+        ExprKind::Float(x) => ConstVal::Float(x),
+        ExprKind::Str(s) => ConstVal::Str(s),
+        _ => return None,
+    })
+}
+
+/// The constant value of a literal or an operator, given its operands' values.
+fn fold(kind: &ExprKind, operand: impl Fn(ExprId) -> Option<ConstVal>) -> Option<ConstVal> {
+    match *kind {
+        ExprKind::Binary { op, lhs, rhs } => fold_arith(op, operand(lhs)?, operand(rhs)?),
+        ExprKind::Unary { op, expr } => fold_unary(op, operand(expr)?),
+        _ => literal(kind),
     }
-    let mut v = fold(first)?;
-    for (op, rhs) in links.into_iter().rev() {
-        v = fold_arith(op, v, fold(rhs)?)?;
-    }
-    Some(v)
 }
 
 /// Folds `-x` and `~x` on a number, only where it can't raise an error.
