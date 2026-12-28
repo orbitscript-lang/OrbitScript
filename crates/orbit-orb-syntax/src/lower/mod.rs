@@ -18,15 +18,18 @@ mod mode;
 pub mod observe;
 mod pattern;
 mod template;
+mod walk;
 
 use orbit_hir as hir;
 use orbit_hir::{BlockId, ExprId, FuncId, FunctionName, LabelId, LocalId, LocalKind, Span, StrId};
 
 use crate::ast::{self, Ast};
 use crate::code::{self, Code};
+use expr::Part;
 use mode::{Check, Compile, Continue, Mode, Reporter, Sym};
 use observe::{Assign, LetDef, Local, Nothing, Observer, TypeNames};
 use orbit_hir::Diagnostic;
+use walk::{Step, Task};
 
 /// Lowers a parsed module to HIR, before the HIR's shared analysis (`orbit_hir::analyze`).
 ///
@@ -86,14 +89,18 @@ fn lower_module<'a, M: Mode<'a>>(
         exports: None,
         scope_meta: None,
         generics: Vec::new(),
+        tasks: Vec::new(),
+        given: ExprId(0),
+        out: Vec::new(),
+        outer: Vec::new(),
     };
     let span = body.span;
     let main = lx.begin_function(FunctionName::Main, span);
     lx.f().is_vararg = true;
     lx.observer.scope_opened(span);
-    let result = lx.module(body);
+    let _started: Step = lx.module(body)?;
+    lx.run()?;
     lx.end_function(main);
-    result?;
     Ok((lx.chunk, lx.reporter, lx.observer))
 }
 
@@ -244,12 +251,12 @@ struct TypeInfo {
 }
 
 /// Where a block's final expression (and every branch of it) puts its value.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 enum Dest {
     /// Evaluated for its effects.
     Discard,
-    /// Assigned to these locals (one value each, from a list of results).
-    Locals(Vec<LocalId>),
+    /// Assigned to this local.
+    Local(LocalId),
     /// Returned from the function (a call keeps all its results and is a tail call).
     Return,
 }
@@ -304,6 +311,13 @@ struct Lowerer<'a, M: Mode<'a>> {
     /// Type parameters in scope: of the `fn` items and `impl` blocks being lowered, and for
     /// an observer also of the struct, enum or alias whose types it is reading.
     generics: Vec<(StrId, Sym<'a, M>)>,
+    /// What is still to be done (see [`walk`]), the next task last.
+    tasks: Vec<Task<'a, M>>,
+    /// The expression lowered last.
+    given: ExprId,
+    /// The open list of statements, and those around it.
+    out: Vec<hir::StmtId>,
+    outer: Vec<Vec<hir::StmtId>>,
 }
 
 type LResult<T> = Result<T, Diagnostic>;
@@ -407,21 +421,18 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
     }
 
     /// Lowers an expression only for the errors in it, after an error in what holds it.
-    fn only_check(&mut self, e: &'a ast::Expr) -> LResult<()> {
-        let mut dropped = Vec::new();
-        self.expr(e, &mut dropped)?;
-        Ok(())
+    fn only_check(&mut self, e: &'a ast::Expr) -> LResult<Step> {
+        self.open_list();
+        self.expr(e, |lx, _| {
+            lx.close_list();
+            lx.done()
+        })
     }
 
     /// Declares the names a pattern binds, after an error in the pattern or in what holds it,
     /// so their uses aren't reported as unknown names. The observer is shown what else the
     /// pattern names.
-    fn declare_pattern_names(
-        &mut self,
-        pat: &'a ast::Pat,
-        let_end: Option<u32>,
-        out: &mut Vec<hir::StmtId>,
-    ) {
+    fn declare_pattern_names(&mut self, pat: &'a ast::Pat, let_end: Option<u32>) {
         self.observe_pattern(pat);
         let mut names = Vec::new();
         pattern::names(pat, &mut names);
@@ -434,7 +445,6 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
             let id = self.observer.local(name, how);
             let local = self.new_local(Some(name.sym), name.span, LocalKind::Normal);
             self.push(
-                out,
                 hir::StmtKind::Let {
                     locals: vec![local],
                     values: hir::ExprList::default(),
@@ -465,10 +475,11 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
         self.f().add_expr_at(kind, span, at)
     }
 
+    /// Adds a statement to the open list.
     #[inline(never)]
-    fn push(&mut self, out: &mut Vec<hir::StmtId>, kind: hir::StmtKind, span: Span) {
+    fn push(&mut self, kind: hir::StmtKind, span: Span) {
         let id = self.f().add_stmt(kind, span);
-        out.push(id);
+        self.out.push(id);
     }
 
     #[inline(never)]
@@ -483,11 +494,10 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
 
     /// A compiler temporary declared (as nil, or with `value`) at the end of `out`.
     #[inline(never)]
-    fn temp(&mut self, value: Option<ExprId>, span: Span, out: &mut Vec<hir::StmtId>) -> LocalId {
+    fn temp(&mut self, value: Option<ExprId>, span: Span) -> LocalId {
         let local = self.new_local(None, span, LocalKind::Hidden);
         let values = value.map_or_else(hir::ExprList::default, |v| vec![v].into());
         self.push(
-            out,
             hir::StmtKind::Let {
                 locals: vec![local],
                 values,
@@ -563,8 +573,9 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
         self.observer.scope_opened(extent);
     }
 
-    /// Closes the innermost scope; its predeclared items are declared at the top of `stmts`.
-    fn close_scope(&mut self, stmts: &mut Vec<hir::StmtId>, span: Span) {
+    /// Closes the innermost scope, whose statements are those of the open list; its
+    /// predeclared items are declared at the top of them.
+    fn close_scope(&mut self, span: Span) {
         self.observer.scope_closed();
         let scope = self.cur().scopes.pop().expect("scope");
         if !scope.predeclared.is_empty() {
@@ -575,7 +586,7 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
                 },
                 span,
             );
-            stmts.insert(0, id);
+            self.out.insert(0, id);
         }
     }
 
@@ -948,140 +959,139 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
     // ---- blocks -------------------------------------------------------------------------------
 
     /// The module's top level: items, statements, and the export table.
-    fn module(&mut self, body: &'a ast::Block) -> LResult<()> {
+    fn module(&mut self, body: &'a ast::Block) -> LResult<Step> {
         let has_pub = body
             .stmts
             .iter()
             .any(|s| matches!(&s.kind, ast::StmtKind::Item(i) if i.is_pub));
-        let mut stmts = Vec::new();
         if has_pub {
             let table = self.add_expr(hir::ExprKind::Table(Vec::new()), body.span);
-            let local = self.temp(Some(table), body.span, &mut stmts);
+            let local = self.temp(Some(table), body.span);
             self.exports = Some(local);
         }
         self.scan_items(&body.stmts);
-        for s in &body.stmts {
-            if has_pub {
-                if let ast::StmtKind::Expr(e) = &s.kind {
-                    if let ast::ExprKind::Return(_) = e.kind {
-                        self.report(
-                            e.span,
-                            code::RETURN_WITH_EXPORTS,
-                            "a module with `pub` items returns its exports; remove this `return`",
-                        )?;
-                    }
-                }
-            }
-            self.stmt(s, &mut stmts)?;
+        self.then(|lx| lx.end_module(body.span));
+        if let Some(tail) = &body.tail {
+            let dest = if has_pub { Dest::Discard } else { Dest::Return };
+            self.tasks.push(Task::Tail(tail, dest));
         }
-        match (&body.tail, self.exports) {
-            (Some(tail), Some(exports)) => {
-                self.tail(tail, &Dest::Discard, &mut stmts)?;
-                let e = self.local_expr(exports, body.span);
-                self.push(&mut stmts, hir::StmtKind::Return(vec![e].into()), body.span);
+        self.module_stmts(&body.stmts)
+    }
+
+    fn module_stmts(&mut self, stmts: &'a [ast::Stmt]) -> LResult<Step> {
+        let Some((s, rest)) = stmts.split_first() else {
+            return self.done();
+        };
+        self.then(|lx| lx.module_stmts(rest));
+        if let ast::StmtKind::Expr(e) = &s.kind {
+            if self.exports.is_some() && matches!(e.kind, ast::ExprKind::Return(_)) {
+                self.report(
+                    e.span,
+                    code::RETURN_WITH_EXPORTS,
+                    "a module with `pub` items returns its exports; remove this `return`",
+                )?;
             }
-            (Some(tail), None) => self.tail(tail, &Dest::Return, &mut stmts)?,
-            (None, Some(exports)) => {
-                let e = self.local_expr(exports, body.span);
-                self.push(&mut stmts, hir::StmtKind::Return(vec![e].into()), body.span);
-            }
-            (None, None) => {}
+        }
+        self.stmt(s)
+    }
+
+    fn end_module(&mut self, span: Span) -> LResult<Step> {
+        if let Some(exports) = self.exports {
+            let e = self.local_expr(exports, span);
+            self.push(hir::StmtKind::Return(vec![e].into()), span);
         }
         if let Some(meta) = self.scope_meta {
-            let value = self.scope_meta_table(body.span);
+            let value = self.scope_meta_table(span);
             let id = self.f().add_stmt(
                 hir::StmtKind::Let {
                     locals: vec![meta],
                     values: vec![value].into(),
                 },
-                body.span,
+                span,
             );
-            stmts.insert(0, id);
+            self.out.insert(0, id);
         }
-        self.close_scope(&mut stmts, body.span);
-        let block = self.new_block(stmts, body.span);
+        self.close_scope(span);
+        let stmts = std::mem::take(&mut self.out);
+        let block = self.new_block(stmts, span);
         self.f().body = block;
-        Ok(())
+        self.done()
     }
 
     /// Lowers `{ ... }` in a scope of its own, its final expression going to `dest`.
-    fn block(&mut self, b: &'a ast::Block, dest: &Dest) -> LResult<BlockId> {
-        let mut stmts = Vec::new();
-        self.block_into(b, dest, &mut stmts)?;
-        Ok(self.new_block(stmts, b.span))
-    }
-
-    /// Like [`Lowerer::block`], appending to `stmts` (which must be a fresh block's list).
-    fn block_into(
+    fn block(
         &mut self,
         b: &'a ast::Block,
-        dest: &Dest,
-        stmts: &mut Vec<hir::StmtId>,
-    ) -> LResult<()> {
+        dest: Dest,
+        then: impl FnOnce(&mut Self, BlockId) -> LResult<Step> + 'a,
+    ) -> LResult<Step> {
+        self.open_list();
+        self.then(move |lx| {
+            let block = lx.close_block(b.span);
+            then(lx, block)
+        });
+        self.block_into(b, dest)
+    }
+
+    /// Like [`Lowerer::block`], adding to the open list (which must be a fresh one).
+    fn block_into(&mut self, b: &'a ast::Block, dest: Dest) -> LResult<Step> {
         self.open_scope(b.span);
-        let result = self.block_contents(b, dest, stmts);
-        self.close_scope(stmts, b.span);
-        result
-    }
-
-    fn block_contents(
-        &mut self,
-        b: &'a ast::Block,
-        dest: &Dest,
-        stmts: &mut Vec<hir::StmtId>,
-    ) -> LResult<()> {
         self.scan_items(&b.stmts);
-        for s in &b.stmts {
-            self.stmt(s, stmts)?;
+        self.then(move |lx| {
+            lx.close_scope(b.span);
+            lx.done()
+        });
+        if let Some(tail) = &b.tail {
+            self.tasks.push(Task::Tail(tail, dest));
         }
-        match &b.tail {
-            Some(tail) => self.tail(tail, dest, stmts),
-            None => Ok(()),
-        }
+        self.start(Task::Stmts(&b.stmts))
     }
 
     // ---- statements ---------------------------------------------------------------------------
 
-    fn stmt(&mut self, s: &'a ast::Stmt, out: &mut Vec<hir::StmtId>) -> LResult<()> {
+    fn stmt(&mut self, s: &'a ast::Stmt) -> LResult<Step> {
         match &s.kind {
             ast::StmtKind::Let {
                 scope,
                 pat,
                 ty,
                 value,
-            } => self.let_stmt(*scope, pat, ty.as_ref(), value.as_ref(), s.span, out),
-            ast::StmtKind::Item(item) => self.item(item, out),
-            ast::StmtKind::Scope(inner) => self.scope_action(inner, s.span, out),
+            } => self.let_stmt(*scope, pat, ty.as_ref(), value.as_ref(), s.span),
+            ast::StmtKind::Item(item) => self.item(item),
+            ast::StmtKind::Scope(inner) => self.scope_action(inner, s.span),
             ast::StmtKind::Error => {
                 self.unparsed(s.span)?;
-                Ok(())
+                self.done()
             }
             _ => {
                 // Statements a hoisted operand added stay in a block of their own, so their
                 // temporaries end with the statement.
-                let mut pre = Vec::new();
-                self.plain_stmt(s, &mut pre)?;
-                if pre.len() > 1 {
-                    let block = self.new_block(pre, s.span);
-                    self.push(out, hir::StmtKind::Block(block), s.span);
-                } else {
-                    out.extend(pre);
-                }
-                Ok(())
+                self.open_list();
+                self.then(|lx| {
+                    let pre = lx.close_list();
+                    if pre.len() > 1 {
+                        let block = lx.new_block(pre, s.span);
+                        lx.push(hir::StmtKind::Block(block), s.span);
+                    } else {
+                        lx.out.extend(pre);
+                    }
+                    lx.done()
+                });
+                self.plain_stmt(s)
             }
         }
     }
 
-    fn plain_stmt(&mut self, s: &'a ast::Stmt, out: &mut Vec<hir::StmtId>) -> LResult<()> {
+    fn plain_stmt(&mut self, s: &'a ast::Stmt) -> LResult<Step> {
         match &s.kind {
-            ast::StmtKind::Expr(e) => self.tail(e, &Dest::Discard, out),
-            ast::StmtKind::Assign { targets, value } => self.assign(targets, value, s.span, out),
+            ast::StmtKind::Expr(e) => self.start(Task::Tail(e, Dest::Discard)),
+            ast::StmtKind::Assign { targets, value } => self.assign(targets, value, s.span),
             ast::StmtKind::CompoundAssign {
                 op,
                 op_at,
                 target,
                 value,
-            } => self.compound_assign(*op, *op_at, target, value, s.span, out),
+            } => self.compound_assign(*op, *op_at, target, value, s.span),
             _ => unreachable!("handled by `stmt`"),
         }
     }
@@ -1093,11 +1103,10 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
         ty: Option<&'a ast::Type>,
         value: Option<&'a ast::Expr>,
         span: Span,
-        out: &mut Vec<hir::StmtId>,
-    ) -> LResult<()> {
+    ) -> LResult<Step> {
         self.observe_type(ty);
         // What gives a plainly bound name its type, for the observer.
-        let plain = |mutable: bool, slot: Option<usize>| Local {
+        let plain = move |mutable: bool, slot: Option<usize>| Local {
             full: pat.span,
             let_end: Some(span.end),
             def: Some(LetDef {
@@ -1107,137 +1116,73 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
                 slot,
             }),
         };
-        if scope {
-            let ast::PatKind::Bind { name, mutable } = pat.kind else {
-                self.report(
-                    pat.span,
-                    code::LET_PATTERN,
-                    "`let scope` binds a single name",
-                )?;
-                return self.let_recovered(pat, value, span, out);
-            };
-            let values = match value {
-                Some(value) => vec![self.single(value, out)?].into(),
-                None => {
+        match &pat.kind {
+            ast::PatKind::Bind { name, mutable } => {
+                let kind = match mutable {
+                    _ if scope => LocalKind::Close,
+                    true => LocalKind::Normal,
+                    false => LocalKind::Const,
+                };
+                let bind = move |lx: &mut Self, values| {
+                    let local = lx.new_local(Some(name.sym), name.span, kind);
+                    let locals = vec![local];
+                    lx.push(hir::StmtKind::Let { locals, values }, span);
+                    let id = lx.observer.local(*name, plain(*mutable, None));
+                    lx.bind_local(name.sym, local, *mutable && !scope, id);
+                    lx.done()
+                };
+                if let Some(value) = value {
+                    return self.single(value, move |lx, v| bind(lx, vec![v].into()));
+                }
+                if scope {
                     self.report(
                         span,
                         code::LET_NEEDS_VALUE,
                         "`let scope` needs a value to close",
                     )?;
-                    hir::ExprList::default()
+                } else if !*mutable {
+                    self.report(
+                        span,
+                        code::LET_NEEDS_VALUE,
+                        format!(
+                            "`let {}` needs a value (only `let mut` may start as nil)",
+                            self.text(name.sym)
+                        ),
+                    )?;
                 }
-            };
-            let local = self.new_local(Some(name.sym), name.span, LocalKind::Close);
-            self.push(
-                out,
-                hir::StmtKind::Let {
-                    locals: vec![local],
-                    values,
-                },
-                span,
-            );
-            let id = self.observer.local(name, plain(mutable, None));
-            self.bind_local(name.sym, local, false, id);
-            return Ok(());
-        }
-        match &pat.kind {
-            ast::PatKind::Bind { name, mutable } => {
-                let values = match value {
-                    Some(v) => vec![self.single(v, out)?].into(),
-                    None if *mutable => hir::ExprList::default(),
-                    None => {
-                        self.report(
-                            span,
-                            code::LET_NEEDS_VALUE,
-                            format!(
-                                "`let {}` needs a value (only `let mut` may start as nil)",
-                                self.text(name.sym)
-                            ),
-                        )?;
-                        hir::ExprList::default()
-                    }
-                };
-                let kind = if *mutable {
-                    LocalKind::Normal
-                } else {
-                    LocalKind::Const
-                };
-                let local = self.new_local(Some(name.sym), name.span, kind);
-                self.push(
-                    out,
-                    hir::StmtKind::Let {
-                        locals: vec![local],
-                        values,
-                    },
-                    span,
-                );
-                let id = self.observer.local(*name, plain(*mutable, None));
-                self.bind_local(name.sym, local, *mutable, id);
-                Ok(())
+                bind(self, hir::ExprList::default())
             }
-            ast::PatKind::Wild => {
-                if let Some(v) = value {
-                    let e = self.expr(v, out)?;
-                    self.push(out, hir::StmtKind::Eval(e), span);
-                }
-                Ok(())
+            _ if scope => {
+                self.report(
+                    pat.span,
+                    code::LET_PATTERN,
+                    "`let scope` binds a single name",
+                )?;
+                self.let_recovered(pat, value, span)
             }
+            ast::PatKind::Wild => match value {
+                Some(v) => self.expr(v, move |lx, e| {
+                    lx.push(hir::StmtKind::Eval(e), span);
+                    lx.done()
+                }),
+                None => self.done(),
+            },
             ast::PatKind::Tuple(items) => {
-                let values = match value {
-                    Some(value) => self.values(value, out)?,
+                let bind = move |lx: &mut Self, values| {
+                    lx.let_tuple(items, values, plain, span)?;
+                    lx.done()
+                };
+                match value {
+                    Some(value) => self.values(value, bind),
                     None => {
                         self.report(
                             span,
                             code::LET_NEEDS_VALUE,
                             "destructuring `let` needs a value",
                         )?;
-                        hir::ExprList::default()
-                    }
-                };
-                let mut locals = Vec::with_capacity(items.len());
-                let mut bindings = Vec::new();
-                // The value types the names by their position only if every item is one.
-                let by_slot = M::Observer::ACTIVE
-                    && items
-                        .iter()
-                        .all(|p| matches!(p.kind, ast::PatKind::Bind { .. } | ast::PatKind::Wild));
-                for (slot, item) in items.iter().enumerate() {
-                    match &item.kind {
-                        ast::PatKind::Bind { name, mutable } => {
-                            let kind = if *mutable {
-                                LocalKind::Normal
-                            } else {
-                                LocalKind::Const
-                            };
-                            let local = self.new_local(Some(name.sym), name.span, kind);
-                            locals.push(local);
-                            let mut how = plain(*mutable, Some(slot));
-                            how.full = item.span;
-                            if !by_slot {
-                                how.def = None;
-                            }
-                            let id = self.observer.local(*name, how);
-                            bindings.push((name.sym, local, *mutable, id));
-                        }
-                        ast::PatKind::Wild => {
-                            locals.push(self.new_local(None, item.span, LocalKind::Hidden));
-                        }
-                        _ => {
-                            self.report(
-                                item.span,
-                                code::LET_PATTERN,
-                                "a `let` tuple holds names or `_`; use `match` for other patterns",
-                            )?;
-                            locals.push(self.new_local(None, item.span, LocalKind::Hidden));
-                            self.declare_pattern_names(item, Some(span.end), out);
-                        }
+                        bind(self, hir::ExprList::default())
                     }
                 }
-                self.push(out, hir::StmtKind::Let { locals, values }, span);
-                for (sym, local, mutable, id) in bindings {
-                    self.bind_local(sym, local, mutable, id);
-                }
-                Ok(())
             }
             ast::PatKind::Struct { .. } => {
                 let Some(value) = value else {
@@ -1246,15 +1191,16 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
                         code::LET_NEEDS_VALUE,
                         "destructuring `let` needs a value",
                     )?;
-                    return self.let_recovered(pat, None, span, out);
+                    return self.let_recovered(pat, None, span);
                 };
-                let v = self.single(value, out)?;
-                let subject = self.temp(Some(v), span, out);
-                let mut binds = Vec::new();
-                self.pattern_binds(pat, &pattern::Access::Local(subject), &mut binds)?;
-                self.observe_pattern(pat);
-                self.emit_binds(binds, Some(span.end), out);
-                Ok(())
+                self.single(value, move |lx, v| {
+                    let subject = lx.temp(Some(v), span);
+                    let mut binds = Vec::new();
+                    lx.pattern_binds(pat, &pattern::Access::Local(subject), &mut binds)?;
+                    lx.observe_pattern(pat);
+                    lx.emit_binds(binds, Some(span.end));
+                    lx.done()
+                })
             }
             _ => {
                 self.report(
@@ -1262,9 +1208,64 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
                     code::LET_PATTERN,
                     "refutable pattern in `let`; use `match` or `if`",
                 )?;
-                self.let_recovered(pat, value, span, out)
+                self.let_recovered(pat, value, span)
             }
         }
+    }
+
+    /// `let (a, _, mut b) = values;`. `plain` says what gives a name in one of the places its
+    /// type.
+    fn let_tuple(
+        &mut self,
+        items: &'a [ast::Pat],
+        values: hir::ExprList,
+        plain: impl Fn(bool, Option<usize>) -> Local<'a>,
+        span: Span,
+    ) -> LResult<()> {
+        let mut locals = Vec::with_capacity(items.len());
+        let mut bindings = Vec::new();
+        // The value types the names by their position only if every item is one.
+        let by_slot = M::Observer::ACTIVE
+            && items
+                .iter()
+                .all(|p| matches!(p.kind, ast::PatKind::Bind { .. } | ast::PatKind::Wild));
+        for (slot, item) in items.iter().enumerate() {
+            match &item.kind {
+                ast::PatKind::Bind { name, mutable } => {
+                    let kind = if *mutable {
+                        LocalKind::Normal
+                    } else {
+                        LocalKind::Const
+                    };
+                    let local = self.new_local(Some(name.sym), name.span, kind);
+                    locals.push(local);
+                    let mut how = plain(*mutable, Some(slot));
+                    how.full = item.span;
+                    if !by_slot {
+                        how.def = None;
+                    }
+                    let id = self.observer.local(*name, how);
+                    bindings.push((name.sym, local, *mutable, id));
+                }
+                ast::PatKind::Wild => {
+                    locals.push(self.new_local(None, item.span, LocalKind::Hidden));
+                }
+                _ => {
+                    self.report(
+                        item.span,
+                        code::LET_PATTERN,
+                        "a `let` tuple holds names or `_`; use `match` for other patterns",
+                    )?;
+                    locals.push(self.new_local(None, item.span, LocalKind::Hidden));
+                    self.declare_pattern_names(item, Some(span.end));
+                }
+            }
+        }
+        self.push(hir::StmtKind::Let { locals, values }, span);
+        for (sym, local, mutable, id) in bindings {
+            self.bind_local(sym, local, mutable, id);
+        }
+        Ok(())
     }
 
     /// What is left of a `let` whose pattern it can't have: the errors in its value, and the
@@ -1274,13 +1275,15 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
         pat: &'a ast::Pat,
         value: Option<&'a ast::Expr>,
         span: Span,
-        out: &mut Vec<hir::StmtId>,
-    ) -> LResult<()> {
-        if let Some(value) = value {
-            self.only_check(value)?;
+    ) -> LResult<Step> {
+        self.then(move |lx| {
+            lx.declare_pattern_names(pat, Some(span.end));
+            lx.done()
+        });
+        match value {
+            Some(value) => self.only_check(value),
+            None => self.done(),
         }
-        self.declare_pattern_names(pat, Some(span.end), out);
-        Ok(())
     }
 
     fn assign(
@@ -1288,19 +1291,18 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
         targets: &'a [ast::Expr],
         value: &'a ast::Expr,
         span: Span,
-        out: &mut Vec<hir::StmtId>,
-    ) -> LResult<()> {
-        let mut places = Vec::with_capacity(targets.len());
-        let mut parts: Vec<expr::Part<'a>> = Vec::new();
+    ) -> LResult<Step> {
+        // The place of each target that is a name; the others have operands to evaluate.
+        let mut names = Vec::with_capacity(targets.len());
+        let mut parts = Vec::new();
         for (slot, t) in targets.iter().enumerate() {
             match &t.kind {
                 ast::ExprKind::Name(sym) => {
-                    // Checked now; a name has no operands to evaluate.
                     let (p, id) = self.name_place(ast::Name {
                         sym: *sym,
                         span: t.span,
                     })?;
-                    places.push(Some(p));
+                    names.push(Some(p));
                     let assign = Assign {
                         value,
                         slot: (targets.len() > 1).then_some(slot),
@@ -1309,13 +1311,13 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
                     self.observer.assigned(id, assign);
                 }
                 ast::ExprKind::Field { obj, .. } => {
-                    parts.push(expr::Part::Expr(obj));
-                    places.push(None);
+                    parts.push(Part::Expr(obj));
+                    names.push(None);
                 }
                 ast::ExprKind::Index { obj, key } => {
-                    parts.push(expr::Part::Expr(obj));
-                    parts.push(expr::Part::Expr(key));
-                    places.push(None);
+                    parts.push(Part::Expr(obj));
+                    parts.push(Part::Expr(key));
+                    names.push(None);
                 }
                 _ => {
                     self.report(
@@ -1328,31 +1330,27 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
                 }
             }
         }
-        parts.push(expr::Part::Values(value));
-        let (mut ids, values) = self.parts(&parts, out)?;
-        ids.reverse();
-        let mut final_places = Vec::with_capacity(targets.len());
-        for (t, p) in targets.iter().zip(places) {
-            if let Some(p) = p {
-                final_places.push(p);
-                continue;
-            }
-            let obj = ids.pop().expect("object");
-            let key = match &t.kind {
-                ast::ExprKind::Field { name, .. } => self.str_expr(name.sym, name.span),
-                _ => ids.pop().expect("key"),
-            };
-            final_places.push(hir::Place::Index { obj, key });
-        }
-        self.push(
-            out,
-            hir::StmtKind::Assign {
-                targets: final_places,
-                values: values.expect("values"),
-            },
-            span,
-        );
-        Ok(())
+        self.parts(parts, move |lx, mut ids| {
+            let mark = lx.out.len();
+            lx.values(value, move |lx, values| {
+                lx.spill(&mut ids, mark);
+                let mut ids = ids.into_iter();
+                let mut places = Vec::with_capacity(targets.len());
+                for (t, name) in targets.iter().zip(names) {
+                    places.push(name.unwrap_or_else(|| {
+                        let obj = ids.next().expect("object");
+                        let key = match &t.kind {
+                            ast::ExprKind::Field { name, .. } => lx.str_expr(name.sym, name.span),
+                            _ => ids.next().expect("key"),
+                        };
+                        hir::Place::Index { obj, key }
+                    }));
+                }
+                let targets = places;
+                lx.push(hir::StmtKind::Assign { targets, values }, span);
+                lx.done()
+            })
+        })
     }
 
     fn compound_assign(
@@ -1362,10 +1360,31 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
         target: &'a ast::Expr,
         value: &'a ast::Expr,
         span: Span,
-        out: &mut Vec<hir::StmtId>,
-    ) -> LResult<()> {
+    ) -> LResult<Step> {
+        // Given the place and a read of it: the value, then the assignment.
+        let rest = move |lx: &mut Self, place, read| {
+            lx.expr(value, move |lx, v| {
+                let combined = lx.add_expr_at(
+                    hir::ExprKind::Binary {
+                        op: expr::bin_op(op),
+                        lhs: read,
+                        rhs: v,
+                    },
+                    span,
+                    op_at,
+                );
+                lx.push(
+                    hir::StmtKind::Assign {
+                        targets: vec![place],
+                        values: vec![combined].into(),
+                    },
+                    span,
+                );
+                lx.done()
+            })
+        };
         // `a.b op= v` reads and writes `a.b` with `a` (and a key) evaluated once.
-        let (place, read) = match &target.kind {
+        match &target.kind {
             ast::ExprKind::Name(sym) => {
                 let name = ast::Name {
                     sym: *sym,
@@ -1381,24 +1400,24 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
                 // The same name read: one reference, made above.
                 let r = self.resolve(name)?;
                 let read = self.resolved_expr(r, name.span);
-                (place, read)
+                rest(self, place, read)
             }
-            ast::ExprKind::Field { obj, name } => {
-                let o = self.expr(obj, out)?;
-                let o = self.stable(o, out);
-                let ro = self.copy_stable(o);
-                let read = self.field(ro, name.sym, target.span);
-                let key = self.str_expr(name.sym, name.span);
-                (hir::Place::Index { obj: o, key }, read)
-            }
+            ast::ExprKind::Field { obj, name } => self.expr(obj, move |lx, o| {
+                let obj = lx.stable(o);
+                let ro = lx.copy_stable(obj);
+                let read = lx.field(ro, name.sym, target.span);
+                let key = lx.str_expr(name.sym, name.span);
+                rest(lx, hir::Place::Index { obj, key }, read)
+            }),
             ast::ExprKind::Index { obj, key } => {
-                let (ids, _) = self.parts(&[expr::Part::Expr(obj), expr::Part::Expr(key)], out)?;
-                let o = self.stable(ids[0], out);
-                let k = self.stable(ids[1], out);
-                let ro = self.copy_stable(o);
-                let rk = self.copy_stable(k);
-                let read = self.add_expr(hir::ExprKind::Index { obj: ro, key: rk }, target.span);
-                (hir::Place::Index { obj: o, key: k }, read)
+                self.parts(vec![Part::Expr(obj), Part::Expr(key)], move |lx, ids| {
+                    let obj = lx.stable(ids[0]);
+                    let key = lx.stable(ids[1]);
+                    let ro = lx.copy_stable(obj);
+                    let rk = lx.copy_stable(key);
+                    let read = lx.add_expr(hir::ExprKind::Index { obj: ro, key: rk }, target.span);
+                    rest(lx, hir::Place::Index { obj, key }, read)
+                })
             }
             _ => {
                 self.report(
@@ -1406,46 +1425,26 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
                     code::INVALID_ASSIGN_TARGET,
                     "invalid left-hand side of assignment",
                 )?;
-                return self.only_check(value);
+                self.only_check(value)
             }
-        };
-        let v = self.expr(value, out)?;
-        let combined = self.add_expr_at(
-            hir::ExprKind::Binary {
-                op: expr::bin_op(op),
-                lhs: read,
-                rhs: v,
-            },
-            span,
-            op_at,
-        );
-        self.push(
-            out,
-            hir::StmtKind::Assign {
-                targets: vec![place],
-                values: vec![combined].into(),
-            },
-            span,
-        );
-        Ok(())
+        }
     }
 
     /// Lowers an expression in a final position: its value (or values) go to `dest`.
-    fn tail(&mut self, e: &'a ast::Expr, dest: &Dest, out: &mut Vec<hir::StmtId>) -> LResult<()> {
+    fn tail(&mut self, e: &'a ast::Expr, dest: Dest) -> LResult<Step> {
         use ast::ExprKind as K;
+        let span = e.span;
         match &e.kind {
-            K::If { .. } => self.if_expr(e, dest, out),
-            K::Match { scrutinee, arms } => self.match_expr(scrutinee, arms, e.span, dest, out),
-            K::Block(b) => {
-                let block = self.block(b, dest)?;
-                self.push(out, hir::StmtKind::Block(block), e.span);
-                Ok(())
-            }
-            K::Loop { label, body } => self.loop_(*label, None, body, e.span, dest, out),
+            K::If { .. } => self.if_expr(e, dest),
+            K::Match { scrutinee, arms } => self.match_expr(scrutinee, arms, span, dest),
+            K::Block(b) => self.block(b, dest, move |lx, block| {
+                lx.push(hir::StmtKind::Block(block), span);
+                lx.done()
+            }),
+            K::Loop { label, body } => self.loop_(*label, None, body, span, dest),
             K::While { label, cond, body } => {
-                self.loop_(*label, Some(cond), body, e.span, &Dest::Discard, out)?;
-                self.assign_nil(dest, e.span, out);
-                Ok(())
+                self.then(move |lx| lx.assign_nil(dest, span));
+                self.loop_(*label, Some(cond), body, span, Dest::Discard)
             }
             K::For {
                 label,
@@ -1453,67 +1452,61 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
                 iter,
                 body,
             } => {
-                self.for_(*label, pat, iter, body, e.span, out)?;
-                self.assign_nil(dest, e.span, out);
-                Ok(())
+                self.then(move |lx| lx.assign_nil(dest, span));
+                self.for_(*label, pat, iter, body, span)
             }
-            K::Return(v) => self.return_(v.as_deref(), e.span, out),
-            K::Break { label, value } => self.break_(*label, value.as_deref(), e.span, out),
-            K::Continue { label } => self.continue_(*label, e.span, out),
+            K::Return(v) => self.return_(v.as_deref(), span),
+            K::Break { label, value } => self.break_(*label, value.as_deref(), span),
+            K::Continue { label } => {
+                self.continue_(*label, span)?;
+                self.done()
+            }
             _ => match dest {
-                Dest::Discard => {
-                    let v = self.expr(e, out)?;
-                    self.push(out, hir::StmtKind::Eval(v), e.span);
-                    Ok(())
-                }
-                Dest::Return => {
-                    let values = self.values(e, out)?;
-                    self.push(out, hir::StmtKind::Return(values), e.span);
-                    Ok(())
-                }
-                Dest::Locals(locals) => {
-                    let values = if locals.len() == 1 {
-                        vec![self.single(e, out)?].into()
-                    } else {
-                        self.values(e, out)?
-                    };
-                    let targets = locals.iter().map(|&l| hir::Place::Local(l)).collect();
-                    self.push(out, hir::StmtKind::Assign { targets, values }, e.span);
-                    Ok(())
-                }
+                Dest::Discard => self.expr(e, move |lx, v| {
+                    lx.push(hir::StmtKind::Eval(v), span);
+                    lx.done()
+                }),
+                Dest::Return => self.values(e, move |lx, values| {
+                    lx.push(hir::StmtKind::Return(values), span);
+                    lx.done()
+                }),
+                Dest::Local(local) => self.single(e, move |lx, v| {
+                    lx.assign_local(local, v, span);
+                    lx.done()
+                }),
             },
         }
     }
 
-    /// A `while` or `for` used as a value is nil.
-    fn assign_nil(&mut self, dest: &Dest, span: Span, out: &mut Vec<hir::StmtId>) {
-        if let Dest::Locals(locals) = dest {
-            let nil = self.add_expr(hir::ExprKind::Nil, span);
-            let targets = locals.iter().map(|&l| hir::Place::Local(l)).collect();
-            self.push(
-                out,
-                hir::StmtKind::Assign {
-                    targets,
-                    values: vec![nil].into(),
-                },
-                span,
-            );
-        }
+    fn assign_local(&mut self, local: LocalId, value: ExprId, span: Span) {
+        self.push(
+            hir::StmtKind::Assign {
+                targets: vec![hir::Place::Local(local)],
+                values: vec![value].into(),
+            },
+            span,
+        );
     }
 
-    fn return_(
-        &mut self,
-        value: Option<&'a ast::Expr>,
-        span: Span,
-        out: &mut Vec<hir::StmtId>,
-    ) -> LResult<()> {
+    /// A `while` or `for` used as a value is nil.
+    fn assign_nil(&mut self, dest: Dest, span: Span) -> LResult<Step> {
+        if let Dest::Local(local) = dest {
+            let nil = self.add_expr(hir::ExprKind::Nil, span);
+            self.assign_local(local, nil, span);
+        }
+        self.done()
+    }
+
+    fn return_(&mut self, value: Option<&'a ast::Expr>, span: Span) -> LResult<Step> {
         self.check_not_scope_action(span, "return")?;
-        let values = match value {
-            Some(v) => self.values(v, out)?,
-            None => hir::ExprList::default(),
+        let end = move |lx: &mut Self, values| {
+            lx.push(hir::StmtKind::Return(values), span);
+            lx.done()
         };
-        self.push(out, hir::StmtKind::Return(values), span);
-        Ok(())
+        match value {
+            Some(v) => self.values(v, end),
+            None => end(self, hir::ExprList::default()),
+        }
     }
 
     /// An error if code in a `scope` action would leave it with `what`.
@@ -1532,51 +1525,46 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
     /// `__close` calls it, and the box is held in a `<close>` local. So the action runs on
     /// every exit from the block, in reverse order with `let scope` bindings, through Lua's own
     /// to-be-closed machinery: `local _ <close> = setmetatable({function() stmt end}, meta)`.
-    fn scope_action(
-        &mut self,
-        inner: &'a ast::Stmt,
-        span: Span,
-        out: &mut Vec<hir::StmtId>,
-    ) -> LResult<()> {
+    fn scope_action(&mut self, inner: &'a ast::Stmt, span: Span) -> LResult<Step> {
         let func = self.begin_function(FunctionName::Anonymous, inner.span);
         self.observer.scope_opened(inner.span);
         self.cur().scope_action = true;
-        let mut stmts = Vec::new();
-        let result = self.stmt(inner, &mut stmts);
-        self.close_scope(&mut stmts, inner.span);
-        let block = self.new_block(stmts, inner.span);
-        self.f().body = block;
-        self.end_function(func);
-        result?;
+        self.open_list();
+        self.then(move |lx| {
+            lx.close_scope(inner.span);
+            let block = lx.close_block(inner.span);
+            lx.f().body = block;
+            lx.end_function(func);
 
-        let closure = self.add_expr(hir::ExprKind::Closure(func), inner.span);
-        let boxed = self.add_expr(
-            hir::ExprKind::Table(vec![hir::TableEntry::Positional(closure)]),
-            span,
-        );
-        let main = self.funcs[0].id;
-        let meta = match self.scope_meta {
-            Some(l) => l,
-            None => {
-                let l = self.funcs[0]
-                    .f
-                    .add_local(hir::Local::new(None, span, LocalKind::Hidden));
-                self.scope_meta = Some(l);
-                l
-            }
-        };
-        let meta = self.func_local_ref(main, meta, span);
-        let value = self.call_global(self.syms.setmetatable, vec![boxed, meta], span);
-        let local = self.new_local(None, span, LocalKind::Close);
-        self.push(
-            out,
-            hir::StmtKind::Let {
-                locals: vec![local],
-                values: vec![value].into(),
-            },
-            span,
-        );
-        Ok(())
+            let closure = lx.add_expr(hir::ExprKind::Closure(func), inner.span);
+            let boxed = lx.add_expr(
+                hir::ExprKind::Table(vec![hir::TableEntry::Positional(closure)]),
+                span,
+            );
+            let main = lx.funcs[0].id;
+            let meta = match lx.scope_meta {
+                Some(l) => l,
+                None => {
+                    let l = lx.funcs[0]
+                        .f
+                        .add_local(hir::Local::new(None, span, LocalKind::Hidden));
+                    lx.scope_meta = Some(l);
+                    l
+                }
+            };
+            let meta = lx.func_local_ref(main, meta, span);
+            let value = lx.call_global(lx.syms.setmetatable, vec![boxed, meta], span);
+            let local = lx.new_local(None, span, LocalKind::Close);
+            lx.push(
+                hir::StmtKind::Let {
+                    locals: vec![local],
+                    values: vec![value].into(),
+                },
+                span,
+            );
+            lx.done()
+        });
+        self.stmt(inner)
     }
 
     /// `{__close = function(box) box[1]() end}`, the metatable `scope` actions share (built in
@@ -1595,9 +1583,9 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
             },
             span,
         );
-        let mut stmts = Vec::new();
-        self.push(&mut stmts, hir::StmtKind::Eval(call), span);
-        let block = self.new_block(stmts, span);
+        self.open_list();
+        self.push(hir::StmtKind::Eval(call), span);
+        let block = self.close_block(span);
         self.f().body = block;
         self.end_function(func);
 

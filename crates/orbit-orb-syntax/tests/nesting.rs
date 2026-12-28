@@ -4,7 +4,7 @@
 //! (Rust's default for spawned threads) on every platform, in debug builds too, whose frames
 //! are much larger than release ones.
 
-use orbit_orb_syntax::{ParseOptions, to_hir};
+use orbit_orb_syntax::{ParseOptions, parse_with, to_hir};
 
 const STACK: usize = 2 << 20;
 
@@ -98,6 +98,53 @@ fn nesting_at_the_limit_fits_a_2_mib_stack() {
                     }
                 }
                 assert!(ok >= 40, "{shape}: only {ok} levels accepted");
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// Lowering keeps its pending work on the heap, so it takes nesting far deeper than a small
+/// native stack would. (Parsing and dropping the tree still recurse, on a large stack here.)
+#[test]
+fn lowering_does_not_recurse() {
+    const LEVELS: usize = 5_000;
+    let nests: &[(&str, &str, &str)] = &[
+        ("fn f() {", "", "}"),
+        ("match 1 { _ => ", "1", "}"),
+        ("if true {", "1", "}"),
+        ("if true { 1 } else {", "1", "}"),
+        ("while true {", "", "}"),
+        ("for i in 1..2 {", "", "}"),
+        ("print(", "1", ")"),
+        ("[", "1", "]"),
+        ("#{ a: ", "1", "}"),
+        ("1 ** ", "1", ""),
+        ("true && (", "true", ")"),
+        ("|x| ", "1", ""),
+        ("scope {", "", "}"),
+    ];
+    std::thread::Builder::new()
+        .stack_size(1 << 30)
+        .spawn(move || {
+            for &(open, middle, close) in nests {
+                let src = open.repeat(LEVELS) + middle + &close.repeat(LEVELS);
+                let options = ParseOptions {
+                    max_depth: u32::MAX,
+                    ..ParseOptions::default()
+                };
+                let ast = parse_with("deep", src.as_bytes(), &options)
+                    .unwrap_or_else(|e| panic!("{open}: {e}"));
+                std::thread::scope(|s| {
+                    std::thread::Builder::new()
+                        .stack_size(128 << 10)
+                        .spawn_scoped(s, || {
+                            let errors = orbit_orb_syntax::lower_collecting(&ast);
+                            assert!(errors.is_empty(), "{open}: {errors:?}");
+                        })
+                        .unwrap();
+                });
             }
         })
         .unwrap()

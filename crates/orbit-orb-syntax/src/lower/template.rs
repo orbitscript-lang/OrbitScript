@@ -1,10 +1,11 @@
 //! Template strings: `f"..."` becomes a `string.format` call.
 
 use orbit_hir as hir;
-use orbit_hir::{ExprId, Span, StmtId};
+use orbit_hir::Span;
 
 use super::expr::Part;
 use super::mode::Mode;
+use super::walk::Step;
 use super::{LResult, Lowerer};
 use crate::ast;
 use crate::code;
@@ -14,8 +15,7 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
         &mut self,
         pieces: &'a [ast::TemplatePiece],
         span: Span,
-        out: &mut Vec<StmtId>,
-    ) -> LResult<ExprId> {
+    ) -> LResult<Step> {
         let mut fmt = Vec::new();
         let mut holes = Vec::new();
         for piece in pieces {
@@ -41,21 +41,17 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
         let fmt = self.intern(&fmt);
         let fmt = self.str_expr(fmt, span);
         if holes.is_empty() {
-            return Ok(fmt);
+            return self.give_id(fmt);
         }
-        let (values, _) = self.parts(&holes, out)?;
-        let string = self.global_expr(self.syms.string, span);
-        let callee = self.field(string, self.syms.format, span);
-        let mut args = Vec::with_capacity(values.len() + 1);
-        args.push(fmt);
-        args.extend(values);
-        Ok(self.add_expr(
-            hir::ExprKind::Call {
-                callee,
-                args: args.into(),
-            },
-            span,
-        ))
+        self.parts(holes, move |lx, values| {
+            let string = lx.global_expr(lx.syms.string, span);
+            let callee = lx.field(string, lx.syms.format, span);
+            let mut args = Vec::with_capacity(values.len() + 1);
+            args.push(fmt);
+            args.extend(values);
+            let args = args.into();
+            lx.give(hir::ExprKind::Call { callee, args }, span)
+        })
     }
 
     /// Translates a hole's spec (Rust's mini-language) to a `string.format` conversion.

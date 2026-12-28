@@ -7,7 +7,7 @@
 //! and aliases can't be checked while the program runs, so they are compile errors.
 
 use orbit_hir as hir;
-use orbit_hir::{CastKind, ExprId, Span, StmtId};
+use orbit_hir::{CastKind, ExprId, Span};
 
 use super::mode::Mode;
 use super::{LResult, Lowerer};
@@ -30,7 +30,6 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
         ty: &'a ast::Type,
         soft: bool,
         span: Span,
-        out: &mut Vec<StmtId>,
     ) -> LResult<ExprId> {
         // The observer reads the target as a type; lowering it below tells it nothing more.
         self.observe_type(Some(ty));
@@ -39,7 +38,7 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
             unreachable!("`as` targets always have a tree")
         };
         if let TypeKind::Union(members) = kind {
-            return self.union_cast(value, ty, members, nilable, soft, span, out);
+            return self.union_cast(value, ty, members, nilable, soft, span);
         }
         let (kind, ty_expr) = match self.cast_target(target)? {
             Target::Any => return Ok(value),
@@ -71,7 +70,6 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
         mut nilable: bool,
         soft: bool,
         span: Span,
-        out: &mut Vec<StmtId>,
     ) -> LResult<ExprId> {
         let mut targets = Vec::new();
         for m in members {
@@ -86,7 +84,7 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
         if nilable {
             targets.push(Target::Scalar(CastKind::Nil));
         }
-        let t = self.temp(Some(value), span, out);
+        let t = self.temp(Some(value), span);
         let mut cond: Option<ExprId> = None;
         for target in targets {
             let (kind, ty) = match target {
@@ -139,18 +137,16 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
             },
             span,
         );
-        let mut then = Vec::new();
+        self.open_list();
         self.push(
-            &mut then,
             hir::StmtKind::Assign {
                 targets: vec![hir::Place::Local(t)],
                 values: vec![fail].into(),
             },
             span,
         );
-        let then = self.new_block(then, span);
+        let then = self.close_block(span);
         self.push(
-            out,
             hir::StmtKind::If {
                 arms: vec![(not, then)],
                 else_: None,
