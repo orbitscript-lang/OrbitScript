@@ -162,7 +162,7 @@ impl<'a> Parser<'a> {
     pub(super) fn run(&mut self) -> PResult<Block> {
         let mut next = self.open_block(None, |_, module| Ok(Next::Done(module)))?;
         loop {
-            let mut step = match next {
+            let step = match next {
                 _ if self.tasks.len() > self.max_depth => Err(self.too_deep()),
                 Next::Stmts => self.stmts(),
                 Next::Stmt => self.statement(),
@@ -174,13 +174,10 @@ impl<'a> Parser<'a> {
                 Next::Give(e) => self.give(e),
                 Next::Done(module) => return Ok(module),
             };
-            while let Err(d) = step {
-                if !self.recover {
-                    return Err(d);
-                }
-                step = self.resume(d);
-            }
-            next = step?;
+            next = match step {
+                Ok(next) => next,
+                Err(d) => self.resume(d)?,
+            };
         }
     }
 
@@ -218,7 +215,7 @@ impl<'a> Parser<'a> {
                 let trailing_comma = self.eat(Punct::Comma)?;
                 if trailing_comma && !self.is(close) {
                     self.tasks.push(Task::List { items, close, then });
-                    return Ok(Next::Expr(Ctx::Normal));
+                    return self.level(0, Ctx::Normal, true);
                 }
                 self.expect(close)?;
                 then(
@@ -235,19 +232,26 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// After the error `d`, when recovering: goes on after what is broken, in the innermost
-    /// construct that can.
+    /// After the error `d`: gives it back, or when recovering, goes on after what is broken, in
+    /// the innermost construct that can.
     #[cold]
-    fn resume(&mut self, d: Diagnostic) -> PResult<Next> {
+    fn resume(&mut self, mut d: Diagnostic) -> PResult<Next> {
+        if !self.recover {
+            return Err(d);
+        }
         loop {
-            match self.tasks.last().expect("the module's block") {
-                Task::Block(_) => return self.broken_stmt(d),
-                Task::Impl(_) => return self.broken_member(d),
-                Task::Match(_) => return self.broken_arm(d),
-                _ => {}
-            }
-            if let Some(Task::Template(t)) = self.tasks.pop() {
-                return self.hole_end(t, Err(d));
+            let step = match self.tasks.last().expect("the module's block") {
+                Task::Block(_) => self.broken_stmt(d),
+                Task::Impl(_) => self.broken_member(d),
+                Task::Match(_) => self.broken_arm(d),
+                _ => match self.tasks.pop() {
+                    Some(Task::Template(t)) => self.hole_end(t, Err(d)),
+                    _ => Err(d),
+                },
+            };
+            match step {
+                Ok(next) => return Ok(next),
+                Err(another) => d = another,
             }
         }
     }

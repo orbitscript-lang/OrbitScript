@@ -6,7 +6,7 @@ use orbit_lua_version::LUA;
 
 use crate::consts::ConstVal;
 use crate::expr::Want;
-use crate::func::{FuncState, Label, Result, ScopeMark, Slot};
+use crate::func::{FuncState, Label, Name, Origin, Result, ScopeMark, Slot};
 use crate::walk::{Step, Task};
 
 /// An assignment target with its object and key already evaluated.
@@ -19,17 +19,17 @@ enum Target {
     Field {
         obj: u8,
         key: u16,
-        origin: Option<orbit_bytecode::Origin>,
+        origin: Option<Origin>,
     },
     Index {
         obj: u8,
         key: u8,
-        origin: Option<orbit_bytecode::Origin>,
+        origin: Option<Origin>,
     },
     IndexInt {
         obj: u8,
         key: u16,
-        origin: Option<orbit_bytecode::Origin>,
+        origin: Option<Origin>,
     },
 }
 
@@ -497,14 +497,10 @@ impl<'a> FuncState<'a> {
             }
             // `CheckUndefined` names the global with a `Const`.
             Target::Index { .. } => return Err(self.error("too many constants")),
-            Target::Field {
-                obj,
-                key,
-                ref origin,
-            } => {
+            Target::Field { obj, key, origin } => {
                 let ic = self.cache();
                 let pc = self.emit(Op::GetField { dst, obj, key, ic });
-                self.origin(pc, 0, origin.clone());
+                self.origin(pc, 0, origin);
                 key
             }
             _ => return Err(self.error("internal error: definition of a non-global")),
@@ -575,7 +571,7 @@ impl<'a> FuncState<'a> {
                     Target::Index {
                         obj,
                         key,
-                        origin: Some(orbit_bytecode::Origin::Upvalue(b"_ENV".as_slice().into())),
+                        origin: Some(Origin::Upvalue(Name::Text("_ENV"))),
                     }
                 }
             }

@@ -20,10 +20,10 @@
 //! call would run before the expression is compiled. The compiler checks that, because a function
 //! that returns `Step` has to get it from somewhere, and an ignored one is a warning.
 
-use orbit_bytecode::{Op, Origin};
+use orbit_bytecode::Op;
 use orbit_hir::{BlockId, ExprId};
 
-use crate::func::{FuncState, Label, Result};
+use crate::func::{FuncState, Label, Origin, Result};
 
 /// Proof that a construct is done or that the tasks finishing it are on the stack.
 #[must_use = "what follows a started expression goes into its closure"]

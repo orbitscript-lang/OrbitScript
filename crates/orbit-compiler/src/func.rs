@@ -3,11 +3,11 @@
 
 use orbit_bytecode::{
     Const, Constant, DebugInfo, FunctionName, LocalInfo, LocalSlot, MAX_CAPTURES, MAX_CONSTS,
-    MAX_REGS, Offset, Op, OperandOrigin, Origin, UnlinkedProto,
+    MAX_REGS, Offset, Op, OperandOrigin, UnlinkedProto,
 };
 use orbit_hir::{
     CaptureFrom, CaptureId, Chunk, ExprId, ExprKind, FuncId, Function, LocalId, SeededMap, Span,
-    StmtKind, StrId,
+    StmtKind, StrId, StringPool,
 };
 
 use crate::CompileError;
@@ -37,11 +37,37 @@ struct LabelState {
     pending: Vec<usize>,
 }
 
-#[derive(Hash, PartialEq, Eq)]
-enum ConstKey {
+/// A constant, before a string's bytes are copied into the function's table.
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+pub(crate) enum ConstKey {
     Int(i64),
+    /// A float's bits.
     Float(u64),
-    Str(Box<[u8]>),
+    Str(StrId),
+}
+
+/// Where a value was read from, for error messages. The name's bytes are only copied when an
+/// instruction records it.
+#[derive(Clone, Copy)]
+pub(crate) enum Origin {
+    Local(Name),
+    Global(Name),
+    Field(Name),
+    Upvalue(Name),
+    Method(Name),
+    Constant(Name),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Name {
+    Id(StrId),
+    Text(&'static str),
+}
+
+impl From<StrId> for Name {
+    fn from(id: StrId) -> Name {
+        Name::Id(id)
+    }
 }
 
 /// The function's constant table, each value in it once.
@@ -51,13 +77,8 @@ struct ConstPool {
 }
 
 impl ConstPool {
-    /// `c`'s index, adding it if it is new; `None` when the table is full.
-    fn index_of(&mut self, c: Constant) -> Option<u32> {
-        let key = match &c {
-            Constant::Int(i) => ConstKey::Int(*i),
-            Constant::Float(x) => ConstKey::Float(x.to_bits()),
-            Constant::Str(s) => ConstKey::Str(s.clone()),
-        };
+    /// `key`'s index, adding it if it is new; `None` when the table is full.
+    fn index_of(&mut self, key: ConstKey, strings: &StringPool) -> Option<u32> {
         if let Some(&k) = self.index.get(&key) {
             return Some(k);
         }
@@ -65,7 +86,11 @@ impl ConstPool {
             return None;
         }
         let k = self.list.len() as u32;
-        self.list.push(c);
+        self.list.push(match key {
+            ConstKey::Int(i) => Constant::Int(i),
+            ConstKey::Float(bits) => Constant::Float(f64::from_bits(bits)),
+            ConstKey::Str(s) => Constant::Str(strings.get(s).into()),
+        });
         self.index.insert(key, k);
         Some(k)
     }
@@ -529,8 +554,24 @@ impl<'a> FuncState<'a> {
             self.origins.push(OperandOrigin {
                 pc: pc as u32,
                 operand,
-                origin,
+                origin: self.recorded(origin),
             });
+        }
+    }
+
+    fn recorded(&self, origin: Origin) -> orbit_bytecode::Origin {
+        use orbit_bytecode::Origin as Recorded;
+        let bytes = |name| match name {
+            Name::Id(id) => self.chunk.strings.get(id).into(),
+            Name::Text(text) => text.as_bytes().into(),
+        };
+        match origin {
+            Origin::Local(n) => Recorded::Local(bytes(n)),
+            Origin::Global(n) => Recorded::Global(bytes(n)),
+            Origin::Field(n) => Recorded::Field(bytes(n)),
+            Origin::Upvalue(n) => Recorded::Upvalue(bytes(n)),
+            Origin::Method(n) => Recorded::Method(bytes(n)),
+            Origin::Constant(n) => Recorded::Constant(bytes(n)),
         }
     }
 
@@ -558,7 +599,7 @@ impl<'a> FuncState<'a> {
         // A generic `for`'s closing value has no name; lua5.5 calls it `(for state)`.
         let origin = self
             .local_origin(l)
-            .or_else(|| Some(Origin::Local(b"(for state)"[..].into())));
+            .or_else(|| Some(Origin::Local(Name::Text("(for state)"))));
         self.origin(pc, 0, origin);
         self.tbc.push((l, r));
     }
@@ -679,8 +720,8 @@ impl<'a> FuncState<'a> {
     /// Constant `c`'s index. Only `LoadConstX` reaches one past `Const`'s
     /// range; [`Self::short_constant`] is for the other instructions.
     #[inline(never)]
-    pub fn constant(&mut self, c: Constant) -> Result<u32> {
-        match self.consts.index_of(c) {
+    pub fn constant(&mut self, c: ConstKey) -> Result<u32> {
+        match self.consts.index_of(c, &self.chunk.strings) {
             Some(k) => Ok(k),
             None => Err(self.error("too many constants")),
         }
@@ -689,20 +730,19 @@ impl<'a> FuncState<'a> {
     /// Constant `c`'s index if an instruction's `Const` operand can hold
     /// it, else `None` (the caller loads it with `LoadConstX` instead).
     #[inline(never)]
-    pub fn short_constant(&mut self, c: Constant) -> Result<Option<Const>> {
+    pub fn short_constant(&mut self, c: ConstKey) -> Result<Option<Const>> {
         Ok(Const::try_from(self.constant(c)?).ok())
     }
 
     /// The string constant `s` as a `Const` operand, if it fits.
     #[inline(never)]
     pub fn str_key(&mut self, s: StrId) -> Result<Option<Const>> {
-        let bytes = self.chunk.strings.get(s).into();
-        self.short_constant(Constant::Str(bytes))
+        self.short_constant(ConstKey::Str(s))
     }
 
     /// `R[dst] = c`, with whichever load instruction reaches its index.
     #[inline(never)]
-    pub fn load_constant(&mut self, dst: u8, c: Constant) -> Result<()> {
+    pub fn load_constant(&mut self, dst: u8, c: ConstKey) -> Result<()> {
         let k = self.constant(c)?;
         match Const::try_from(k) {
             Ok(k) => self.emit(Op::LoadConst { dst, k }),
@@ -714,8 +754,7 @@ impl<'a> FuncState<'a> {
     /// `R[dst] = s`, the string constant.
     #[inline(never)]
     pub fn load_str(&mut self, dst: u8, s: StrId) -> Result<()> {
-        let bytes = self.chunk.strings.get(s).into();
-        self.load_constant(dst, Constant::Str(bytes))
+        self.load_constant(dst, ConstKey::Str(s))
     }
 
     /// A fresh inline-cache slot. Past `u16::MAX` slots, the last one is shared (a cache miss
@@ -748,17 +787,8 @@ impl<'a> FuncState<'a> {
 
     // ---- locals and scopes ----
 
-    #[inline(never)]
-    pub fn name_bytes(&self, s: StrId) -> Box<[u8]> {
-        self.chunk.strings.get(s).into()
-    }
-
-    #[inline(never)]
     pub fn local_origin(&self, l: LocalId) -> Option<Origin> {
-        self.f
-            .local(l)
-            .name
-            .map(|n| Origin::Local(self.name_bytes(n)))
+        self.f.local(l).name.map(|n| Origin::Local(n.into()))
     }
 
     pub fn open_scope(&mut self) -> ScopeMark {

@@ -1842,15 +1842,10 @@ impl<'a> Parser<'a> {
     }
 
     /// Adds a union member, flattening a (parenthesised) union into its members.
-    fn push_member(&self, members: &mut Vec<Type>, t: Type) {
-        match t.kind {
-            Some(kind) if matches!(*kind, TypeKind::Union(_)) => {
-                let TypeKind::Union(inner) = *kind else {
-                    unreachable!()
-                };
-                members.extend(inner);
-            }
-            kind => self.push_type(members, Type { span: t.span, kind }),
+    fn push_member(&self, members: &mut Vec<Type>, mut t: Type) {
+        match t.kind.as_deref_mut() {
+            Some(TypeKind::Union(inner)) => members.append(inner),
+            _ => self.push_type(members, t),
         }
     }
 
@@ -2201,7 +2196,7 @@ impl<'a> Parser<'a> {
                     op,
                     op_at,
                 });
-                Ok(Next::Binary(op.binding_power().1, level.ctx))
+                self.level(op.binding_power().1, level.ctx, false)
             }
             _ if level.range && (self.is(Punct::DotDot) || self.is(Punct::DotDotEq)) => {
                 self.range(level, lhs)

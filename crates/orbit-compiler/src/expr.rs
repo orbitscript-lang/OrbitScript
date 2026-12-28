@@ -1,12 +1,12 @@
 //! Expressions: values into registers, multiple results, calls and conditions.
 
-use orbit_bytecode::{Const, Constant, MULTI, Op, Origin, cast};
+use orbit_bytecode::{Const, MULTI, Op, cast};
 use orbit_hir::{
     BinOp, CaptureId, Cast, CastKind, ExprId, ExprKind, ExprList, LocalId, StrId, TableEntry, UnOp,
 };
 
 use crate::consts::{self, ConstVal};
-use crate::func::{FuncState, Label, Result, Slot};
+use crate::func::{ConstKey, FuncState, Label, Name, Origin, Result, Slot};
 use crate::walk::{Step, Task};
 
 /// How many values an expression list must produce.
@@ -158,12 +158,12 @@ impl<'a> FuncState<'a> {
                 Ok(value) => {
                     self.emit(Op::LoadInt { dst, value });
                 }
-                Err(_) => self.load_constant(dst, Constant::Int(i))?,
+                Err(_) => self.load_constant(dst, ConstKey::Int(i))?,
             },
-            ConstVal::Float(x) => self.load_constant(dst, Constant::Float(x))?,
+            ConstVal::Float(x) => self.load_constant(dst, ConstKey::Float(x.to_bits()))?,
             ConstVal::Str(s) => {
                 self.load_str(dst, s)?;
-                return Ok(Some(Origin::Constant(self.name_bytes(s))));
+                return Ok(Some(Origin::Constant(s.into())));
             }
         }
         Ok(None)
@@ -202,7 +202,7 @@ impl<'a> FuncState<'a> {
             ExprKind::Capture(c) => self.capture_to(dst, c),
             ExprKind::Env => {
                 self.emit(Op::CapGet { dst, cap: 0 });
-                Ok(Some(Origin::Upvalue(b"_ENV".as_slice().into())))
+                Ok(Some(Origin::Upvalue(Name::Text("_ENV"))))
             }
             ExprKind::Global(name) => self.global_to(dst, name),
             ExprKind::Closure(func) => self.emit_closure(dst, func).map(|()| None),
@@ -249,13 +249,13 @@ impl<'a> FuncState<'a> {
 
     /// `R[dst] = ...[key]`, a field of the vararg table.
     fn vararg_index_to(&mut self, dst: u8, key: ExprId) -> Result<Step> {
-        let name: Box<[u8]> = match self.const_of(key) {
-            Some(ConstVal::Str(s)) => self.name_bytes(s),
+        let name = match self.const_of(key) {
+            Some(ConstVal::Str(s)) => s.into(),
             // Lua names no integer key of a vararg table.
-            _ => b"?".as_slice().into(),
+            _ => Name::Text("?"),
         };
         match self.const_of(key) {
-            Some(ConstVal::Str(_)) if &*name == b"n" => {
+            Some(ConstVal::Str(s)) if self.chunk.strings.get(s) == b"n" => {
                 self.emit(Op::VarargLen { dst });
             }
             Some(ConstVal::Int(i @ 1..=255)) => {
@@ -301,9 +301,7 @@ impl<'a> FuncState<'a> {
                 cap: c.0 as u8,
             });
         }
-        Ok(Some(Origin::Upvalue(
-            self.name_bytes(self.f.capture(c).name),
-        )))
+        Ok(Some(Origin::Upvalue(self.f.capture(c).name.into())))
     }
 
     /// `R[dst] = name`, a global.
@@ -318,11 +316,11 @@ impl<'a> FuncState<'a> {
                 let key = c.alloc()?;
                 c.load_str(key, name)?;
                 let pc = c.emit(Op::GetIndex { dst, obj: dst, key });
-                c.origin(pc, 0, Some(Origin::Upvalue(b"_ENV".as_slice().into())));
+                c.origin(pc, 0, Some(Origin::Upvalue(Name::Text("_ENV"))));
                 Ok(())
             })?;
         }
-        Ok(Some(Origin::Global(self.name_bytes(name))))
+        Ok(Some(Origin::Global(name.into())))
     }
 
     /// `R[dst] =` the first result of the call `e`.
@@ -407,7 +405,7 @@ impl<'a> FuncState<'a> {
             ExprKind::Capture(c) => Some(self.f.capture(c).name),
             _ => None,
         };
-        name.is_some_and(|n| &*self.name_bytes(n) == b"_ENV")
+        name.is_some_and(|n| self.chunk.strings.get(n) == b"_ENV")
     }
 
     /// `R[dst] = obj[key]`.
@@ -421,12 +419,12 @@ impl<'a> FuncState<'a> {
                 _ => None,
             };
             let origin = match key_const {
-                Some(ConstVal::Str(s)) if c.is_env_variable(obj) => Origin::Global(c.name_bytes(s)),
-                Some(ConstVal::Str(s)) => Origin::Field(c.name_bytes(s)),
+                Some(ConstVal::Str(s)) if c.is_env_variable(obj) => Origin::Global(s.into()),
+                Some(ConstVal::Str(s)) => Origin::Field(s.into()),
                 Some(ConstVal::Int(_)) if !vararg_table => {
-                    Origin::Field(b"integer index".as_slice().into())
+                    Origin::Field(Name::Text("integer index"))
                 }
-                _ => Origin::Field(b"?".as_slice().into()),
+                _ => Origin::Field(Name::Text("?")),
             };
             let op = if let Some(key) = short_key {
                 let ic = c.cache();
@@ -458,8 +456,8 @@ impl<'a> FuncState<'a> {
     /// index fits a `Const`.
     fn number_operand(&mut self, e: ExprId) -> Result<Option<Const>> {
         match self.const_of(e) {
-            Some(ConstVal::Int(i)) => self.short_constant(Constant::Int(i)),
-            Some(ConstVal::Float(x)) => self.short_constant(Constant::Float(x)),
+            Some(ConstVal::Int(i)) => self.short_constant(ConstKey::Int(i)),
+            Some(ConstVal::Float(x)) => self.short_constant(ConstKey::Float(x.to_bits())),
             _ => Ok(None),
         }
     }
@@ -837,7 +835,7 @@ impl<'a> FuncState<'a> {
                 self.free = func as usize;
                 self.expr_any(obj, move |c, obj| {
                     c.method_callee(func, obj, name, at)?;
-                    let origin = Some(Origin::Method(c.name_bytes(name)));
+                    let origin = Some(Origin::Method(name.into()));
                     rest(c, args, 1, origin)
                 })
             }
