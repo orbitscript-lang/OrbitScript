@@ -153,6 +153,9 @@ impl Config {
     /// text (`load`, `require`, [`Scope::load`](crate::Scope::load))
     /// recurses as deep as the source nests and keeps to the same budget:
     /// source nested too deeply for what is left gets a syntax error.
+    /// String patterns and `std.json` recurse too and also give an error
+    /// rather than go past it. A native of the host's that recurses can ask
+    /// [`Stack::native_stack_exhausted`](crate::stack::Stack::native_stack_exhausted).
     ///
     /// The thread that runs scripts needs this budget plus room for the
     /// host's own frames above its call into the isolate, and some 16 KiB

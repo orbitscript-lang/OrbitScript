@@ -375,3 +375,47 @@ fn orbitscript_uses_it() {
     .unwrap();
     assert_eq!(v, [r#"[1,{"k":"v"}]"#]);
 }
+
+/// Decoding and encoding recurse, so on a thread with a small stack a deep
+/// value gets an error, never a crash.
+#[test]
+fn deep_documents_on_a_small_stack_are_an_error() {
+    std::thread::Builder::new()
+        .stack_size(128 << 10)
+        .spawn(|| {
+            let mut iso =
+                Runtime::new().new_isolate(Config::default().native_stack_limit(64 << 10));
+            orbit_std::install(&mut iso, &orbit_std::Options::default()).unwrap();
+            iso.exec(Chunk::new(
+                r#"local json = require 'std.json'
+                   for _, doc in ipairs {
+                     ('['):rep(126) .. (']'):rep(126),
+                     ('{"a":'):rep(126) .. '1' .. ('}'):rep(126),
+                   } do
+                     local v, message
+                     local function f()
+                       v, message = json.decode(doc)
+                       string.gsub('x', 'x', f)
+                     end
+                     local ok, e = pcall(f)
+                     assert(not ok and e:find('C stack overflow'), e)
+                     assert(v == nil and message:find('recursion limit exceeded'), message)
+                   end
+                   local deep = {}
+                   for _ = 1, 120 do deep = {deep} end
+                   local message
+                   local function f()
+                     local ok, e = pcall(json.encode, deep)
+                     message = not ok and e
+                     string.gsub('x', 'x', f)
+                   end
+                   assert(not pcall(f))
+                   assert(message:find('nested this deep'), message)
+                   assert(json.encode({1, {2}}) == '[1,[2]]')"#,
+            ))
+            .unwrap_or_else(|e| panic!("{e}"));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

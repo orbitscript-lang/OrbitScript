@@ -489,6 +489,10 @@ impl Encoder {
                 "cannot encode tables nested over {MAX_DEPTH} deep"
             )));
         }
+        // As many levels can take more native stack than a small thread has.
+        if s.native_stack_exhausted() {
+            return Err(bad("cannot encode tables nested this deep on this stack"));
+        }
         self.open.push(id);
         let base = s.top();
         let r = self.table_body(s, t, shape);
@@ -782,6 +786,16 @@ impl<'b> Build<'_, 'b> {
             E::custom("out of memory")
         })
     }
+
+    /// Checked before each array and object: `serde_json` stops at
+    /// [`MAX_DEPTH`] levels, which can take more native stack than a small
+    /// thread has left.
+    fn check_depth<E: de::Error>(&self) -> Result<(), E> {
+        if self.s.native_stack_exhausted() {
+            return Err(E::custom("recursion limit exceeded"));
+        }
+        Ok(())
+    }
 }
 
 impl<'de> DeserializeSeed<'de> for Build<'_, '_> {
@@ -838,6 +852,7 @@ impl<'de> Visitor<'de> for Build<'_, '_> {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<(), A::Error> {
+        self.check_depth()?;
         self.s.create_table(seq.size_hint().unwrap_or(0) as i32, 0);
         let (mut i, mut holes) = (0, false);
         while seq.next_element_seed(self.again())?.is_some() {
@@ -856,6 +871,7 @@ impl<'de> Visitor<'de> for Build<'_, '_> {
     }
 
     fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<(), A::Error> {
+        self.check_depth()?;
         self.s.create_table(0, map.size_hint().unwrap_or(0) as i32);
         let mut empty = true;
         while map.next_key_seed(Key { s: &mut *self.s })?.is_some() {

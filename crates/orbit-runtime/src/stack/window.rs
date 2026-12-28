@@ -624,6 +624,16 @@ impl<'s> Stack<'s> {
         self.ctx.locale()
     }
 
+    /// What string patterns match by in this isolate: its locale, and how
+    /// far down the native stack a match may recurse.
+    #[inline]
+    pub(crate) fn pattern_context(&self) -> crate::stdlib::string::pattern::Context<'_> {
+        crate::stdlib::string::pattern::Context {
+            chars: self.ctx.locale().chars(),
+            stack_floor: self.ctx.vm.rt.host.limits.stack_floor,
+        }
+    }
+
     /// Upvalue `i` (1-based) of the running native closure if it is a
     /// string, as a handle.
     #[inline]
@@ -2593,6 +2603,14 @@ impl<'s> Stack<'s> {
     /// locale.
     pub fn decimal_point(&self) -> OrbitString {
         self.ctx.locale().decimal_point().into()
+    }
+
+    /// Whether the isolate's native stack budget
+    /// (`orbit::Config::native_stack_limit`) is used up here. A native that
+    /// recurses as deep as its input nests checks it at each level and
+    /// gives an error once it is; calls into scripts check it themselves.
+    pub fn native_stack_exhausted(&self) -> bool {
+        crate::vm::stack_here() < self.ctx.vm.rt.host.limits.stack_floor
     }
 
     /// Whether `os.setlocale` changes this isolate's locale or the

@@ -158,11 +158,11 @@ fn deeply_nested_source_gets_an_error_on_a_small_stack() {
         .unwrap();
 }
 
-/// The other deep recursions scripts can cause have a fixed depth limit
-/// (string patterns, 200 calls of the matcher). They fit below the last
-/// nested call a small stack allows.
+/// String patterns recurse up to 200 calls of the matcher, tens of KiB.
+/// With less than that left of a small stack, a pattern is too complex
+/// sooner, while an ordinary pattern works however deep the calls are.
 #[test]
-fn a_pattern_at_its_depth_limit_fits_a_small_stack() {
+fn a_deep_pattern_gets_an_error_on_a_small_stack() {
     std::thread::Builder::new()
         .stack_size(128 << 10)
         .spawn(|| {
@@ -171,16 +171,19 @@ fn a_pattern_at_its_depth_limit_fits_a_small_stack() {
             orbit_std::install(&mut iso, &orbit_std::Options::default()).unwrap();
             iso.exec(Chunk::new(
                 "local s, p = ('a'):rep(199), ('a?'):rep(199)
-                 local deepest, levels = 0, 0
+                 local deep, message, levels = {}, nil, 0
                  local function f()
-                   local _, e = s:find(p)
-                   deepest = e
                    levels = levels + 1
+                   local ok, e = pcall(string.find, s, p)
+                   deep[levels] = ok
+                   if not ok then message = e end
+                   assert(('key = value'):match('^(%w+)%s*=%s*(%w+)$') == 'key')
                    s:gsub('^a', f)
                  end
                  local ok, e = pcall(f)
                  assert(not ok and e:find('C stack overflow'), e)
-                 assert(deepest == 199 and levels > 3)",
+                 assert(levels > 3 and not deep[levels])
+                 assert(message:find('pattern too complex'), message)",
             ))
             .unwrap_or_else(|e| panic!("{e}"));
         })

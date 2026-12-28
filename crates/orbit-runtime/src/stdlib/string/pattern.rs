@@ -1,9 +1,10 @@
 //! Lua patterns (manual §6.4.1): a backtracking matcher that interprets the
-//! pattern bytes directly. Pure: no VM access.
+//! pattern bytes directly. No VM access: a [`Context`] says what it needs.
 
 use std::fmt;
 
 use crate::locale::{CharTables, class};
+use crate::vm::stack_here;
 
 /// Most captures one pattern may have.
 pub(crate) const MAX_CAPTURES: usize = 32;
@@ -11,6 +12,22 @@ pub(crate) const MAX_CAPTURES: usize = 32;
 /// Deepest nesting of matcher calls before `pattern too complex`; the
 /// reference accepts `string.rep("a?", 199)` and rejects 200.
 const MAX_DEPTH: usize = 200;
+
+/// Nesting that needs no look at the native stack: a few KiB, which every
+/// library function has.
+const SHALLOW: usize = 16;
+
+/// What matching depends on besides the subject and the pattern
+/// ([`Stack::pattern_context`](crate::stack::Stack)).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Context<'a> {
+    /// The locale's character classes.
+    pub(crate) chars: &'a CharTables,
+    /// The lowest address the native stack may reach. The matcher recurses,
+    /// and [`MAX_DEPTH`] levels take tens of KiB, which a small stack may
+    /// not have left: past this a pattern is too complex too.
+    pub(crate) stack_floor: usize,
+}
 
 /// Bytes that make a pattern more than a plain substring search.
 const SPECIALS: &[u8] = b"^$*+?.([%-";
@@ -179,8 +196,7 @@ enum Suffix {
 pub(crate) struct Matcher<'a, 'c> {
     src: &'a [u8],
     pat: &'a [u8],
-    /// The locale's character classes.
-    chars: &'a CharTables,
+    cx: Context<'a>,
     depth: usize,
     caps: &'c mut Captures,
 }
@@ -189,13 +205,13 @@ impl<'a, 'c> Matcher<'a, 'c> {
     pub(crate) fn new(
         src: &'a [u8],
         pat: &'a [u8],
-        chars: &'a CharTables,
+        cx: Context<'a>,
         caps: &'c mut Captures,
     ) -> Self {
         Matcher {
             src,
             pat,
-            chars,
+            cx,
             depth: 0,
             caps,
         }
@@ -264,9 +280,13 @@ impl<'a, 'c> Matcher<'a, 'c> {
         }
     }
 
+    fn too_deep(&self) -> bool {
+        self.depth > MAX_DEPTH || stack_here() < self.cx.stack_floor
+    }
+
     fn go(&mut self, s: usize, p: usize) -> Res<Option<usize>> {
         self.depth += 1;
-        if self.depth > MAX_DEPTH {
+        if self.depth > SHALLOW && self.too_deep() {
             return Err(PatternError::TooComplex);
         }
         let r = self.step(s, p);
@@ -414,7 +434,7 @@ impl<'a, 'c> Matcher<'a, 'c> {
             Item::Lit(l) => rest.iter().position(|&c| c != l).unwrap_or(rest.len()),
             Item::Class { mask, neg } => rest
                 .iter()
-                .position(|&c| self.chars.is(c, mask) == neg)
+                .position(|&c| self.cx.chars.is(c, mask) == neg)
                 .unwrap_or(rest.len()),
             Item::Set { p, close } => rest
                 .iter()
@@ -592,7 +612,7 @@ impl<'a, 'c> Matcher<'a, 'c> {
         match it {
             Item::Any => true,
             Item::Lit(l) => l == c,
-            Item::Class { mask, neg } => self.chars.is(c, mask) != neg,
+            Item::Class { mask, neg } => self.cx.chars.is(c, mask) != neg,
             Item::Set { p, close } => self.in_set(c, p, close),
         }
     }
@@ -601,7 +621,7 @@ impl<'a, 'c> Matcher<'a, 'c> {
     fn single(&self, c: u8, p: usize, end: usize) -> bool {
         match self.pat[p] {
             b'.' => true,
-            b'%' => class(self.chars, c, self.pat[p + 1]),
+            b'%' => class(self.cx.chars, c, self.pat[p + 1]),
             b'[' => self.in_set(c, p, end - 1),
             l => l == c,
         }
@@ -619,7 +639,7 @@ impl<'a, 'c> Matcher<'a, 'c> {
             // A `%` escapes the next byte even when that is the closing
             // `]` (after a range ending in an escaped `%`, as in `[ -%%]`).
             if pat[q] == b'%' {
-                if class(self.chars, c, pat[q + 1]) {
+                if class(self.cx.chars, c, pat[q + 1]) {
                     return !negate;
                 }
                 q += 2;
@@ -663,29 +683,32 @@ fn class(chars: &CharTables, c: u8, cl: u8) -> bool {
 pub(crate) fn search(
     src: &[u8],
     pat: &[u8],
-    chars: &CharTables,
+    cx: Context<'_>,
     init: usize,
     caps: &mut Captures,
 ) -> Res<Option<(usize, usize)>> {
     let anchored = pat.first() == Some(&b'^');
-    Matcher::new(src, pat, chars, caps).find_from(init, usize::from(anchored), anchored, None)
+    Matcher::new(src, pat, cx, caps).find_from(init, usize::from(anchored), anchored, None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// The C locale and no limit on the native stack.
+    static C: Context<'static> = Context {
+        chars: &crate::locale::C_TABLES,
+        stack_floor: 0,
+    };
+
     fn find(s: &str, p: &str) -> Res<Option<(usize, usize)>> {
         let mut caps = Captures::new();
-        Ok(
-            search(s.as_bytes(), p.as_bytes(), &CharTables::c(), 0, &mut caps)?
-                .map(|(a, b)| (a + 1, b)),
-        )
+        Ok(search(s.as_bytes(), p.as_bytes(), C, 0, &mut caps)?.map(|(a, b)| (a + 1, b)))
     }
 
     fn cap(s: &str, p: &str) -> Vec<String> {
         let mut m = Captures::new();
-        let (a, b) = search(s.as_bytes(), p.as_bytes(), &CharTables::c(), 0, &mut m)
+        let (a, b) = search(s.as_bytes(), p.as_bytes(), C, 0, &mut m)
             .unwrap()
             .unwrap();
         (0..m.nresults())
@@ -754,9 +777,7 @@ mod tests {
         assert_eq!(find("a", "[a%"), Err(PatternError::MissingBracket));
         assert_eq!(find("a", "%f"), Err(PatternError::MissingFrontierBracket));
         let mut m = Captures::new();
-        let (a, b) = search(b"a", b"(()", &CharTables::c(), 0, &mut m)
-            .unwrap()
-            .unwrap();
+        let (a, b) = search(b"a", b"(()", C, 0, &mut m).unwrap().unwrap();
         assert_eq!(m.capture(0, a, b), Err(PatternError::UnfinishedCapture));
         assert_eq!(find("a", ".)"), Err(PatternError::InvalidPatternCapture));
         assert_eq!(find("a", "%1"), Err(PatternError::InvalidCaptureIndex(1)));

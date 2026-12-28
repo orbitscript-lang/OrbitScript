@@ -13,7 +13,7 @@ use crate::stack::{
 
 use orbit_macros::native;
 
-use pattern::{Capture, Captures, Matcher, PatternError};
+use pattern::{Capture, Captures, Context, Matcher, PatternError};
 
 pub(crate) const FUNCTIONS: &[LibraryRow] = &[
     library_row::<len>(),
@@ -282,7 +282,7 @@ fn find_aux(s: &mut Stack<'_>, find: bool) -> StackResult<Return> {
         });
     }
     let mut caps = Captures::new();
-    let (a, b) = match pattern::search(hay, pat, s.locale().chars(), init, &mut caps) {
+    let (a, b) = match pattern::search(hay, pat, s.pattern_context(), init, &mut caps) {
         Ok(Some(m)) => m,
         Ok(None) => {
             s.push_nil();
@@ -349,7 +349,7 @@ fn gmatch_step(s: &mut Stack<'_>) -> StackResult<Return> {
     let found = Matcher::new(
         s.handle_bytes(subject),
         s.handle_bytes(pattern),
-        s.locale().chars(),
+        s.pattern_context(),
         &mut caps,
     )
     .find_from(start, 0, false, last);
@@ -394,7 +394,7 @@ fn gsub(s: &mut Stack<'_>) -> StackResult<Return> {
             s.handle_bytes(subject),
             s.handle_bytes(pat),
             s.handle_bytes(r),
-            s.locale().chars(),
+            s.pattern_context(),
             &mut caps,
             max,
             &mut out,
@@ -439,7 +439,7 @@ fn gsub_text(
     subject: &[u8],
     pattern: &[u8],
     repl: &[u8],
-    chars: &crate::locale::CharTables,
+    cx: Context<'_>,
     caps: &mut Captures,
     max: i64,
     out: &mut Vec<u8>,
@@ -452,7 +452,7 @@ fn gsub_text(
     };
     let mut last = None;
     while done.count < max {
-        let found = Matcher::new(subject, pattern, chars, caps).find_from(
+        let found = Matcher::new(subject, pattern, cx, caps).find_from(
             done.tail,
             usize::from(anchored),
             anchored,
@@ -484,6 +484,7 @@ fn gsub_calls(
 ) -> StackResult<Done> {
     let anchored = s.handle_bytes(pat).first() == Some(&b'^');
     let chars = s.locale().chars_rc();
+    let stack_floor = s.pattern_context().stack_floor;
     let table = s.type_at(3) == Type::Table;
     let mut done = Done {
         count: 0,
@@ -492,7 +493,11 @@ fn gsub_calls(
     };
     let mut last = None;
     while done.count < max {
-        let found = find_next(s, subject, pat, &chars, caps, done.tail, anchored, last);
+        let cx = Context {
+            chars: &chars,
+            stack_floor,
+        };
+        let found = find_next(s, subject, pat, cx, caps, done.tail, anchored, last);
         let f = match found {
             Ok(Some((start, end))) => Found { start, end },
             Ok(None) => break,
@@ -518,13 +523,13 @@ fn find_next(
     st: &Stack<'_>,
     s: Gc<LuaStr>,
     p: Gc<LuaStr>,
-    chars: &crate::locale::CharTables,
+    cx: Context<'_>,
     caps: &mut Captures,
     pos: usize,
     anchored: bool,
     last: Option<usize>,
 ) -> Result<Option<(usize, usize)>, PatternError> {
-    Matcher::new(st.handle_bytes(s), st.handle_bytes(p), chars, caps).find_from(
+    Matcher::new(st.handle_bytes(s), st.handle_bytes(p), cx, caps).find_from(
         pos,
         usize::from(anchored),
         anchored,
