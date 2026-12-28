@@ -1,4 +1,6 @@
-//! Recursive-descent parser for items and statements, precedence climbing for expressions.
+//! Parser: one method per construct for items and statements, precedence climbing for
+//! expressions. What a construct is inside of is kept on the heap ([`walk`]), so nesting is not
+//! limited by the native stack.
 //!
 //! Parsing is purely syntactic: names stay unresolved until lowering. The grammar follows the
 //! locked proposal (`docs/design/orbitscript-syntax/proposal.md`) and, where it is silent, Rust:
@@ -10,6 +12,9 @@ use crate::lexer::{Lexer, TemplatePart};
 use crate::token::{Keyword, Punct, Token, TokenKind};
 use orbit_hir::{Code, Diagnostic};
 use orbit_hir::{Span, StrId};
+
+mod walk;
+use walk::{Items, Level, Next, OpenHole, OpenImpl, OpenMatch, OpenTemplate, Task};
 
 /// Parser settings. The defaults are what the runtime uses; the other flags are for tools
 /// (`orbit-check`, a language server) and never change how a program runs.
@@ -138,9 +143,8 @@ fn parse_module(
         },
         ahead: None,
         prev_end: 0,
-        depth: 0,
-        result_parens: false,
-        max_depth: options.max_depth,
+        tasks: Vec::new(),
+        max_depth: options.max_depth as usize,
         type_trees: options.type_trees,
         stub: options.stub,
         recover: options.recover,
@@ -153,12 +157,8 @@ fn parse_module(
     };
     p.advance()?;
     let start = p.tok.span.start;
-    let (stmts, tail) = p.block_body(None)?;
-    let body = Block {
-        stmts,
-        tail,
-        span: Span::new(start.min(p.tok.span.end), src.len() as u32),
-    };
+    let mut body = p.run()?;
+    body.span = Span::new(start.min(p.tok.span.end), src.len() as u32);
     let comments = p.lx.take_comments();
     let errors = std::mem::take(&mut p.errors);
     let (strings, source) = p.lx.finish();
@@ -198,10 +198,9 @@ struct Parser<'a> {
     ahead: Option<Token>,
     /// End of the last consumed token.
     prev_end: u32,
-    depth: u32,
-    /// The next type is a function's result, where a tuple may end with `...T`.
-    result_parens: bool,
-    max_depth: u32,
+    /// The constructs around the current token, outermost first.
+    tasks: Vec<Task<'a>>,
+    max_depth: usize,
     type_trees: bool,
     stub: bool,
     recover: bool,
@@ -245,7 +244,7 @@ const STATEMENT_KEYWORDS: &[Keyword] = &[
 ];
 const ITEM_KEYWORDS: usize = 10;
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
     // ---- tokens -------------------------------------------------------------------------------
 
     // Token helpers are kept out of line: they are called from hundreds of places, and
@@ -568,19 +567,6 @@ impl Parser<'_> {
     }
 
     #[inline(never)]
-    fn enter(&mut self) -> PResult<()> {
-        self.depth += 1;
-        if self.depth > self.max_depth {
-            return Err(self.error(self.tok.span, "expression or block nested too deeply"));
-        }
-        Ok(())
-    }
-
-    fn leave(&mut self) {
-        self.depth -= 1;
-    }
-
-    #[inline(never)]
     fn name(&mut self) -> PResult<Name> {
         match self.tok.kind {
             TokenKind::Ident(sym) => {
@@ -640,48 +626,34 @@ impl Parser<'_> {
     // ---- blocks and statements ----------------------------------------------------------------
 
     /// `{ ... }`.
-    fn block(&mut self) -> PResult<Block> {
-        self.enter()?;
-        let start = self.expect(Punct::LBrace)?.start;
-        let (stmts, tail) = self.block_body(Some(start))?;
-        // When recovering, `block_body` may stop early and report the missing `}` itself.
-        if !self.recover || self.is(Punct::RBrace) {
-            self.expect(Punct::RBrace)?;
-        }
-        self.leave();
-        Ok(Block {
-            stmts,
-            tail,
-            span: self.span_from(start),
-        })
+    fn block(
+        &mut self,
+        then: impl FnOnce(&mut Self, Block) -> PResult<Next> + 'static,
+    ) -> PResult<Next> {
+        let open = self.expect(Punct::LBrace)?.start;
+        self.open_block(Some(open), then)
     }
 
-    /// Statements up to `}` (when `open` is the `{`) or the end of the module.
-    fn block_body(&mut self, open: Option<u32>) -> PResult<(Vec<Stmt>, Option<Box<Expr>>)> {
-        let mut stmts = Vec::new();
+    /// The next statement of the innermost block, or its end: `}`, or the end of the module.
+    fn stmts(&mut self) -> PResult<Next> {
+        let open = self.innermost_block().open;
         loop {
             let kind = self.tok.kind;
             match kind {
-                TokenKind::Punct(Punct::RBrace) if open.is_some() => return Ok((stmts, None)),
+                TokenKind::Punct(Punct::RBrace) if open.is_some() => return self.end_block(None),
                 TokenKind::Eof => {
                     self.block_at_eof(open)?;
-                    return Ok((stmts, None));
+                    return self.end_block(None);
                 }
                 TokenKind::Punct(Punct::Semi) => self.advance()?,
                 _ if open.is_some() && self.item_at_line_start() => {
                     let d = self.unclosed(open.unwrap_or_default());
                     self.recovered(d);
-                    return Ok((stmts, None));
+                    return self.end_block(None);
                 }
                 _ => {
-                    let start = self.tok.span.start;
-                    let depth = self.depth;
-                    let parsed = self.statement();
-                    if let Some(tail) =
-                        self.add_statement(parsed, open, start, depth, &mut stmts)?
-                    {
-                        return Ok((stmts, Some(tail)));
-                    }
+                    self.innermost_block().stmt_start = self.tok.span.start;
+                    return self.statement();
                 }
             }
         }
@@ -700,64 +672,79 @@ impl Parser<'_> {
         Ok(())
     }
 
-    /// Adds what [`Self::statement`] parsed (from `start`, at nesting `depth`) to `stmts`, or
-    /// gives the block's tail expression when the block ends after it. Out of line, to keep
-    /// `block_body`'s frame, which nested blocks repeat, small.
-    fn add_statement(
-        &mut self,
-        parsed: PResult<StmtOrTail>,
-        open: Option<u32>,
-        start: u32,
-        depth: u32,
-        stmts: &mut Vec<Stmt>,
-    ) -> PResult<Option<Box<Expr>>> {
-        let err = match parsed {
-            Ok(StmtOrTail::Stmt(s)) => {
-                stmts.push(s);
-                return Ok(None);
+    /// Ends the innermost block and goes on with what it belongs to.
+    fn end_block(&mut self, tail: Option<Box<Expr>>) -> PResult<Next> {
+        let Some(Task::Block(block)) = self.tasks.pop() else {
+            unreachable!("in a block");
+        };
+        let mut start = 0;
+        if let Some(open) = block.open {
+            start = open;
+            // When recovering, `stmts` may stop early and report the missing `}` itself.
+            if !self.recover || self.is(Punct::RBrace) {
+                self.expect(Punct::RBrace)?;
             }
-            Ok(StmtOrTail::Tail(e)) => {
+        }
+        let body = Block {
+            stmts: block.stmts,
+            tail,
+            span: self.span_from(start),
+        };
+        (block.then)(self, body)
+    }
+
+    /// Adds what [`Self::statement`] parsed to the innermost block and goes on with the next
+    /// statement, or ends the block with its tail expression.
+    fn end_stmt(&mut self, mut parsed: StmtOrTail) -> PResult<Next> {
+        while let Some(&Task::Scope { start }) = self.tasks.last() {
+            self.tasks.pop();
+            parsed = self.scope_end(start, parsed)?;
+        }
+        let stmt = match parsed {
+            StmtOrTail::Stmt(s) => s,
+            StmtOrTail::Tail(e) => {
+                let block = self.innermost_block();
+                let (open, start) = (block.open, block.stmt_start);
                 let at_end = match open {
                     Some(_) => self.is(Punct::RBrace),
                     None => self.tok.kind == TokenKind::Eof,
                 };
                 if at_end {
-                    return Ok(Some(Box::new(e)));
+                    return self.end_block(Some(Box::new(e)));
                 }
                 let d = self.expected("`;`");
-                if self.recover && self.tok.span.start != start {
-                    // A missing `;`: keep the expression and go on.
-                    self.recovered(d);
-                    let span = e.span;
-                    stmts.push(Stmt {
-                        kind: StmtKind::Expr(e),
-                        span,
-                    });
-                    return Ok(None);
+                if !self.recover || self.tok.span.start == start {
+                    return Err(d);
                 }
-                d
+                // A missing `;`: keep the expression and go on.
+                self.recovered(d);
+                expr_stmt(e)
             }
-            Err(d) => d,
         };
-        if !self.recover {
-            return Err(err);
-        }
-        self.depth = depth;
-        self.report_in(err, start);
-        self.synchronize(start, open.is_some(), Sync::Statement);
-        stmts.push(Stmt {
-            kind: StmtKind::Error,
-            span: self.span_from(start),
-        });
-        Ok(None)
+        self.innermost_block().stmts.push(stmt);
+        Ok(Next::Stmts)
     }
 
-    /// One statement, or a block's tail expression. Each kind is parsed out of line so that
-    /// this frame, which every level of nested blocks passes through, stays small.
-    fn statement(&mut self) -> PResult<StmtOrTail> {
+    /// After the error `d` in a statement of the innermost block: skips the rest of it.
+    #[cold]
+    fn broken_stmt(&mut self, d: Diagnostic) -> PResult<Next> {
+        let block = self.innermost_block();
+        let (open, start) = (block.open, block.stmt_start);
+        self.report_in(d, start);
+        self.synchronize(start, open.is_some(), Sync::Statement);
+        let span = self.span_from(start);
+        self.innermost_block().stmts.push(Stmt {
+            kind: StmtKind::Error,
+            span,
+        });
+        Ok(Next::Stmts)
+    }
+
+    /// One statement, or a block's tail expression, for [`Self::end_stmt`].
+    fn statement(&mut self) -> PResult<Next> {
         let kind = self.tok.kind;
         match kind {
-            TokenKind::Keyword(Keyword::Let) => self.let_stmt().map(StmtOrTail::Stmt),
+            TokenKind::Keyword(Keyword::Let) => self.let_stmt(),
             TokenKind::Keyword(
                 Keyword::Fn
                 | Keyword::Pub
@@ -768,46 +755,33 @@ impl Parser<'_> {
                 | Keyword::Const
                 | Keyword::Global
                 | Keyword::Extern,
-            ) => self.item_stmt(),
-            TokenKind::Ident(_) if self.is_type_keyword() && self.type_is_keyword()? => {
-                self.item_stmt()
-            }
+            ) => self.item(),
+            TokenKind::Ident(_) if self.is_type_keyword() && self.type_is_keyword()? => self.item(),
             TokenKind::Ident(_) if self.is_scope() && self.scope_is_keyword()? => self.scope_stmt(),
             _ if self.starts_block_like() => self.block_like_stmt(),
-            _ => self.expr_stmt(),
+            _ => {
+                let start = self.tok.span.start;
+                self.expr(move |p, e| p.expr_stmt(start, e))
+            }
         }
     }
 
-    /// An item declared in a block.
-    fn item_stmt(&mut self) -> PResult<StmtOrTail> {
-        // Through `map`, to keep the item off this frame, which nested functions repeat.
-        self.item().map(|item| {
-            StmtOrTail::Stmt(Stmt {
-                span: item.span,
-                kind: StmtKind::Item(Box::new(item)),
-            })
-        })
-    }
-
     /// `scope stmt` or `scope { ... }`, at `scope`.
-    fn scope_stmt(&mut self) -> PResult<StmtOrTail> {
+    fn scope_stmt(&mut self) -> PResult<Next> {
         let start = self.tok.span.start;
         self.advance()?;
-        let inner = if self.is(Punct::LBrace) {
-            let block = self.block()?;
-            let span = block.span;
-            Stmt {
-                kind: StmtKind::Expr(Expr {
-                    kind: ExprKind::Block(block),
-                    span,
-                }),
-                span,
-            }
-        } else {
-            match self.statement()? {
-                StmtOrTail::Stmt(s) => s,
-                StmtOrTail::Tail(_) => return Err(self.expected("`;`")),
-            }
+        self.tasks.push(Task::Scope { start });
+        if self.is(Punct::LBrace) {
+            return self
+                .block(|p, block| p.end_stmt(StmtOrTail::Stmt(expr_stmt(block_expr(block)))));
+        }
+        Ok(Next::Stmt)
+    }
+
+    /// `scope` with the statement `inner`.
+    fn scope_end(&mut self, start: u32, inner: StmtOrTail) -> PResult<StmtOrTail> {
+        let StmtOrTail::Stmt(inner) = inner else {
+            return Err(self.expected("`;`"));
         };
         if matches!(inner.kind, StmtKind::Let { .. } | StmtKind::Item(_)) {
             return Err(self.error(
@@ -822,84 +796,87 @@ impl Parser<'_> {
     }
 
     /// A block-like expression at the start of a statement, which ends the statement.
-    fn block_like_stmt(&mut self) -> PResult<StmtOrTail> {
-        let e = self.primary(Ctx::Normal)?;
-        if self.eat(Punct::Semi)? || !self.is(Punct::RBrace) && self.tok.kind != TokenKind::Eof {
-            let span = e.span;
-            return Ok(StmtOrTail::Stmt(Stmt {
-                kind: StmtKind::Expr(e),
-                span,
-            }));
-        }
-        Ok(StmtOrTail::Tail(e))
+    fn block_like_stmt(&mut self) -> PResult<Next> {
+        self.then(|p, e| {
+            let ends = p.eat(Punct::Semi)? || !p.is(Punct::RBrace) && p.tok.kind != TokenKind::Eof;
+            p.end_stmt(if ends {
+                StmtOrTail::Stmt(expr_stmt(e))
+            } else {
+                StmtOrTail::Tail(e)
+            })
+        });
+        self.primary()
     }
 
-    /// An expression statement, an assignment, or a block's tail expression.
-    fn expr_stmt(&mut self) -> PResult<StmtOrTail> {
-        let start = self.tok.span.start;
-        let e = self.expr()?;
-        let e = match self.assignment(start, e)? {
-            Ok(assign) => {
-                self.semi()?;
-                return Ok(StmtOrTail::Stmt(assign));
+    /// An expression statement, an assignment, or a block's tail expression, after its first
+    /// expression `e`.
+    fn expr_stmt(&mut self, start: u32, e: Expr) -> PResult<Next> {
+        self.assignment(start, e, move |p, e| {
+            let e = match e {
+                Ok(assign) => {
+                    p.semi()?;
+                    return p.end_stmt(StmtOrTail::Stmt(assign));
+                }
+                Err(e) => e,
+            };
+            if p.eat(Punct::Semi)? {
+                let span = p.span_from(start);
+                return p.end_stmt(StmtOrTail::Stmt(Stmt {
+                    kind: StmtKind::Expr(e),
+                    span,
+                }));
             }
-            Err(e) => e,
-        };
-        if self.eat(Punct::Semi)? {
-            let span = self.span_from(start);
-            return Ok(StmtOrTail::Stmt(Stmt {
-                kind: StmtKind::Expr(e),
-                span,
-            }));
-        }
-        Ok(StmtOrTail::Tail(e))
+            p.end_stmt(StmtOrTail::Tail(e))
+        })
     }
 
-    /// The rest of an assignment whose target `e` (starting at `start`) is
-    /// parsed, when `=` or a compound operator follows; otherwise `e` back.
-    /// The caller takes the `;`.
-    fn assignment(&mut self, start: u32, mut e: Expr) -> PResult<Result<Stmt, Expr>> {
+    /// The rest of an assignment whose target `e` (starting at `start`) is parsed, when `=` or
+    /// a compound operator follows; otherwise `e` back. `then` takes the `;`.
+    fn assignment(
+        &mut self,
+        start: u32,
+        mut e: Expr,
+        then: impl FnOnce(&mut Self, Result<Stmt, Expr>) -> PResult<Next> + 'static,
+    ) -> PResult<Next> {
         if self.is(Punct::Assign) {
             self.advance()?;
-            let value = self.expr()?;
-            let targets = match e.kind {
-                ExprKind::Tuple(ref mut items) => std::mem::take(items),
-                _ => vec![e],
-            };
-            for t in &targets {
-                if !matches!(
-                    t.kind,
-                    ExprKind::Name(_) | ExprKind::Field { .. } | ExprKind::Index { .. }
-                ) {
-                    return Err(self.error(t.span, "invalid left-hand side of assignment"));
+            return self.expr(move |p, value| {
+                let targets = match e.kind {
+                    ExprKind::Tuple(ref mut items) => std::mem::take(items),
+                    _ => vec![e],
+                };
+                for t in &targets {
+                    p.check_target(t)?;
                 }
-            }
-            return Ok(Ok(Stmt {
-                kind: StmtKind::Assign { targets, value },
-                span: self.span_from(start),
-            }));
+                let kind = StmtKind::Assign { targets, value };
+                let span = p.span_from(start);
+                then(p, Ok(Stmt { kind, span }))
+            });
         }
         if let Some(op) = self.compound_op() {
             let op_at = self.tok.span.start;
             self.advance()?;
-            let value = self.expr()?;
-            if !matches!(
-                e.kind,
-                ExprKind::Name(_) | ExprKind::Field { .. } | ExprKind::Index { .. }
-            ) {
-                return Err(self.error(e.span, "invalid left-hand side of assignment"));
-            }
-            return Ok(Ok(Stmt {
-                kind: StmtKind::CompoundAssign {
+            return self.expr(move |p, value| {
+                p.check_target(&e)?;
+                let kind = StmtKind::CompoundAssign {
                     op,
                     op_at,
                     target: e,
                     value,
-                },
-                span: self.span_from(start),
-            }));
+                };
+                let span = p.span_from(start);
+                then(p, Ok(Stmt { kind, span }))
+            });
         }
-        Ok(Err(e))
+        then(self, Err(e))
+    }
+
+    /// Fails unless `e` can be assigned to.
+    fn check_target(&self, e: &Expr) -> PResult<()> {
+        match e.kind {
+            ExprKind::Name(_) | ExprKind::Field { .. } | ExprKind::Index { .. } => Ok(()),
+            _ => Err(self.error(e.span, "invalid left-hand side of assignment")),
+        }
     }
 
     /// `scope` is a keyword at the start of a statement unless it's used as a variable
@@ -947,7 +924,7 @@ impl Parser<'_> {
         })
     }
 
-    fn let_stmt(&mut self) -> PResult<Stmt> {
+    fn let_stmt(&mut self) -> PResult<Next> {
         let start = self.tok.span.start;
         self.advance()?;
         let mut scope = false;
@@ -972,70 +949,95 @@ impl Parser<'_> {
         } else {
             None
         };
-        let value = if self.eat(Punct::Assign)? {
-            Some(self.expr()?)
-        } else {
-            None
-        };
+        if self.eat(Punct::Assign)? {
+            return self.expr(move |p, value| p.let_end(start, scope, pat, ty, Some(value)));
+        }
+        self.let_end(start, scope, pat, ty, None)
+    }
+
+    fn let_end(
+        &mut self,
+        start: u32,
+        scope: bool,
+        pat: Pat,
+        ty: Option<Type>,
+        value: Option<Expr>,
+    ) -> PResult<Next> {
         self.semi()?;
-        Ok(Stmt {
-            kind: StmtKind::Let {
-                scope,
-                pat,
-                ty,
-                value,
-            },
-            span: self.span_from(start),
-        })
+        let kind = StmtKind::Let {
+            scope,
+            pat,
+            ty,
+            value,
+        };
+        let span = self.span_from(start);
+        self.end_stmt(StmtOrTail::Stmt(Stmt { kind, span }))
     }
 
     // ---- items --------------------------------------------------------------------------------
 
-    fn item(&mut self) -> PResult<Item> {
-        let start = self.tok.span.start;
-        let docs = self.item_docs();
-        let is_pub = self.eat_kw(Keyword::Pub)?;
-        // Each kind is parsed out of line so that this frame, which every level of nested
-        // functions passes through, stays small.
+    /// An item declared in a block.
+    fn item(&mut self) -> PResult<Next> {
+        let head = self.item_head()?;
         let kind = match self.tok.kind {
-            TokenKind::Ident(_) if self.is_type_keyword() => self.type_alias(),
-            TokenKind::Keyword(Keyword::Fn) => self.fn_decl(false).map(ItemKind::Fn),
-            TokenKind::Keyword(Keyword::Struct) => self.struct_decl().map(ItemKind::Struct),
-            TokenKind::Keyword(Keyword::Enum) => self.enum_decl().map(ItemKind::Enum),
-            TokenKind::Keyword(Keyword::Impl) if !is_pub => self.impl_decl().map(ItemKind::Impl),
-            TokenKind::Keyword(Keyword::Use) if !is_pub => self.use_decl().map(ItemKind::Use),
-            TokenKind::Keyword(Keyword::Const) => self.const_decl(),
-            TokenKind::Keyword(Keyword::Global) if !is_pub => self.global_decl(),
-            TokenKind::Keyword(Keyword::Extern) if !is_pub => self.extern_decl(),
-            _ if is_pub => {
-                Err(self.expected("`fn`, `struct`, `enum`, `const` or `type` after `pub`"))
+            TokenKind::Ident(_) if self.is_type_keyword() => self.type_alias()?,
+            TokenKind::Keyword(Keyword::Fn) => {
+                return self.fn_decl(false, move |p, f| p.item_end(head, ItemKind::Fn(f)));
             }
-            _ => Err(self.expected("an item")),
+            TokenKind::Keyword(Keyword::Struct) => ItemKind::Struct(self.struct_decl()?),
+            TokenKind::Keyword(Keyword::Enum) => ItemKind::Enum(self.enum_decl()?),
+            TokenKind::Keyword(Keyword::Impl) if !head.is_pub => return self.impl_decl(head),
+            TokenKind::Keyword(Keyword::Use) if !head.is_pub => ItemKind::Use(self.use_decl()?),
+            TokenKind::Keyword(Keyword::Const) => {
+                self.advance()?;
+                let name = self.name()?;
+                return self.const_rest(name, move |p, kind| p.item_end(head, kind));
+            }
+            TokenKind::Keyword(Keyword::Global) if !head.is_pub => return self.global_decl(head),
+            TokenKind::Keyword(Keyword::Extern) if !head.is_pub => self.extern_decl()?,
+            _ if head.is_pub => {
+                return Err(self.expected("`fn`, `struct`, `enum`, `const` or `type` after `pub`"));
+            }
+            _ => return Err(self.expected("an item")),
         };
-        // Through `map`, to keep the item kind off this frame.
-        kind.map(|kind| Item {
-            is_pub,
-            kind,
-            span: self.span_from(start),
-            docs,
+        self.item_end(head, kind)
+    }
+
+    /// `[pub]`, and the item's doc comments.
+    fn item_head(&mut self) -> PResult<ItemHead> {
+        Ok(ItemHead {
+            start: self.tok.span.start,
+            docs: self.item_docs(),
+            is_pub: self.eat_kw(Keyword::Pub)?,
         })
     }
 
-    /// `const NAME[: T] = value;`.
-    fn const_decl(&mut self) -> PResult<ItemKind> {
-        self.advance()?;
-        let name = self.name()?;
-        self.const_rest(name)
+    fn item_end(&mut self, head: ItemHead, kind: ItemKind) -> PResult<Next> {
+        let item = self.finish_item(head, kind);
+        self.end_stmt(StmtOrTail::Stmt(Stmt {
+            span: item.span,
+            kind: StmtKind::Item(Box::new(item)),
+        }))
+    }
+
+    fn finish_item(&self, head: ItemHead, kind: ItemKind) -> Item {
+        Item {
+            is_pub: head.is_pub,
+            kind,
+            span: self.span_from(head.start),
+            docs: head.docs,
+        }
     }
 
     /// `global NAME = value;`.
-    fn global_decl(&mut self) -> PResult<ItemKind> {
+    fn global_decl(&mut self, head: ItemHead) -> PResult<Next> {
         self.advance()?;
         let name = self.name()?;
         self.expect(Punct::Assign)?;
-        let value = self.expr()?;
-        self.semi()?;
-        Ok(ItemKind::Global { name, value })
+        self.expr(move |p, value| {
+            p.semi()?;
+            p.item_end(head, ItemKind::Global { name, value })
+        })
     }
 
     /// `extern a, b;`.
@@ -1050,20 +1052,26 @@ impl Parser<'_> {
     }
 
     /// `[: T] = value;` after `const NAME`; a stub may write `: T;` with no value.
-    fn const_rest(&mut self, name: Name) -> PResult<ItemKind> {
+    fn const_rest(
+        &mut self,
+        name: Name,
+        then: impl FnOnce(&mut Self, ItemKind) -> PResult<Next> + 'static,
+    ) -> PResult<Next> {
         let ty = if self.eat(Punct::Colon)? {
             Some(self.type_ann()?)
         } else {
             None
         };
-        let value = if self.stub && ty.is_some() && self.is(Punct::Semi) {
-            None
-        } else {
-            self.expect(Punct::Assign)?;
-            Some(self.expr()?)
-        };
-        self.semi()?;
-        Ok(ItemKind::Const { name, ty, value })
+        if self.stub && ty.is_some() && self.eat(Punct::Semi)? {
+            let value = None;
+            return then(self, ItemKind::Const { name, ty, value });
+        }
+        self.expect(Punct::Assign)?;
+        self.expr(move |p, value| {
+            p.semi()?;
+            let value = Some(value);
+            then(p, ItemKind::Const { name, ty, value })
+        })
     }
 
     /// `type Name<T> = T;` (the current token is `type`).
@@ -1101,15 +1109,21 @@ impl Parser<'_> {
     }
 
     /// `fn name(...) { ... }`; a `member` (a function in `impl`) may be named by a keyword.
-    fn fn_decl(&mut self, member: bool) -> PResult<FnDecl> {
-        // The header is parsed out of line, to keep this frame, which nested functions
-        // repeat, small.
+    fn fn_decl(
+        &mut self,
+        member: bool,
+        then: impl FnOnce(&mut Self, FnDecl) -> PResult<Next> + 'static,
+    ) -> PResult<Next> {
         let mut decl = self.fn_header(member)?;
-        if !(self.stub && self.eat(Punct::Semi)?) {
-            decl.body = Some(self.block()?);
+        if self.stub && self.eat(Punct::Semi)? {
+            decl.span = self.span_from(decl.span.start);
+            return then(self, decl);
         }
-        decl.span = self.span_from(decl.span.start);
-        Ok(decl)
+        self.block(move |p, body| {
+            decl.body = Some(body);
+            decl.span = p.span_from(decl.span.start);
+            then(p, decl)
+        })
     }
 
     /// `fn name<generics>(params) [-> T]`, as a declaration with no body yet.
@@ -1138,7 +1152,7 @@ impl Parser<'_> {
         let mut sig = self.params(Punct::RParen)?;
         self.expect(Punct::RParen)?;
         if self.eat(Punct::Arrow)? {
-            sig.ret = Some(self.result_type(true)?);
+            sig.ret = Some(self.result_type()?);
         }
         Ok(sig)
     }
@@ -1165,19 +1179,28 @@ impl Parser<'_> {
                 sig.self_param = Some(self.tok.span);
                 self.advance()?;
                 if self.eat(Punct::Colon)? {
-                    sig.self_ty = Some(self.type_of(unions)?);
+                    sig.self_ty = Some(self.type_of(TypeCtx {
+                        unions,
+                        ..TypeCtx::ANY
+                    })?);
                 }
             } else if self.eat(Punct::DotDotDot)? {
                 sig.rest = Some(self.name()?);
                 if self.eat(Punct::Colon)? {
-                    sig.rest_ty = Some(self.type_of(unions)?);
+                    sig.rest_ty = Some(self.type_of(TypeCtx {
+                        unions,
+                        ..TypeCtx::ANY
+                    })?);
                 }
             } else {
                 let mutable = self.eat_kw(Keyword::Mut)?;
                 let name = self.name()?;
                 let name = (name.sym != self.sym_underscore).then_some(name);
                 let ty = if self.eat(Punct::Colon)? {
-                    Some(self.type_of(unions)?)
+                    Some(self.type_of(TypeCtx {
+                        unions,
+                        ..TypeCtx::ANY
+                    })?)
                 } else {
                     None
                 };
@@ -1314,7 +1337,7 @@ impl Parser<'_> {
         })
     }
 
-    fn impl_decl(&mut self) -> PResult<ImplDecl> {
+    fn impl_decl(&mut self, head: ItemHead) -> PResult<Next> {
         self.advance()?; // impl
         let generics = self.generics()?;
         let target = match self.tok.kind {
@@ -1329,62 +1352,76 @@ impl Parser<'_> {
             ));
         }
         let open = self.expect(Punct::LBrace)?.start;
-        let mut members = Vec::new();
-        while !self.is(Punct::RBrace) {
-            if self.recover && (self.tok.kind == TokenKind::Eof || self.item_at_line_start()) {
-                let d = self.unclosed(open);
-                self.recovered(d);
-                break;
-            }
-            let start = self.tok.span.start;
-            let depth = self.depth;
-            match self.impl_member() {
-                Ok(member) => members.push(member),
-                Err(d) if self.recover => {
-                    self.depth = depth;
-                    self.report_in(d, start);
-                    self.synchronize(start, true, Sync::Member);
-                    members.push(Item {
-                        is_pub: false,
-                        kind: ItemKind::Error,
-                        span: self.span_from(start),
-                        docs: Vec::new(),
-                    });
-                }
-                Err(d) => return Err(d),
-            }
+        self.tasks.push(Task::Impl(Box::new(OpenImpl {
+            head,
+            decl: ImplDecl {
+                generics,
+                target,
+                target_args,
+                members: Vec::new(),
+            },
+            open,
+            member_start: open,
+        })));
+        Ok(Next::Members)
+    }
+
+    /// The next member of the innermost `impl`, or its end.
+    fn members(&mut self) -> PResult<Next> {
+        let mut ends = self.is(Punct::RBrace);
+        if self.recover && !ends && (self.tok.kind == TokenKind::Eof || self.item_at_line_start()) {
+            let open = self.innermost_impl().open;
+            let d = self.unclosed(open);
+            self.recovered(d);
+            ends = true;
+        }
+        if !ends {
+            self.innermost_impl().member_start = self.tok.span.start;
+            return self.member();
         }
         if !self.recover || self.is(Punct::RBrace) {
             self.expect(Punct::RBrace)?;
         }
-        Ok(ImplDecl {
-            generics,
-            target,
-            target_args,
-            members,
-        })
+        let Some(Task::Impl(i)) = self.tasks.pop() else {
+            unreachable!("in an `impl`");
+        };
+        self.item_end(i.head, ItemKind::Impl(i.decl))
     }
 
     /// A `fn` or `const` in an `impl` block.
-    fn impl_member(&mut self) -> PResult<Item> {
-        let start = self.tok.span.start;
-        let docs = self.item_docs();
-        let is_pub = self.eat_kw(Keyword::Pub)?;
-        let kind = match self.tok.kind {
-            TokenKind::Keyword(Keyword::Fn) => ItemKind::Fn(self.fn_decl(true)?),
+    fn member(&mut self) -> PResult<Next> {
+        let head = self.item_head()?;
+        match self.tok.kind {
+            TokenKind::Keyword(Keyword::Fn) => {
+                self.fn_decl(true, move |p, f| p.member_end(head, ItemKind::Fn(f)))
+            }
             TokenKind::Keyword(Keyword::Const) => {
                 self.advance()?;
                 let name = self.member_name()?;
-                self.const_rest(name)?
+                self.const_rest(name, move |p, kind| p.member_end(head, kind))
             }
-            _ => return Err(self.expected("`fn` or `const` in `impl`")),
+            _ => Err(self.expected("`fn` or `const` in `impl`")),
+        }
+    }
+
+    fn member_end(&mut self, head: ItemHead, kind: ItemKind) -> PResult<Next> {
+        let member = self.finish_item(head, kind);
+        self.innermost_impl().decl.members.push(member);
+        Ok(Next::Members)
+    }
+
+    /// After the error `d` in a member of the innermost `impl`: skips the rest of it.
+    #[cold]
+    fn broken_member(&mut self, d: Diagnostic) -> PResult<Next> {
+        let start = self.innermost_impl().member_start;
+        self.report_in(d, start);
+        self.synchronize(start, true, Sync::Member);
+        let head = ItemHead {
+            start,
+            docs: Vec::new(),
+            is_pub: false,
         };
-        Ok(Item {
-            is_pub,
-            kind,
-            span: self.span_from(start),
-            docs,
-        })
+        self.member_end(head, ItemKind::Error)
     }
 
     fn use_decl(&mut self) -> PResult<UseDecl> {
@@ -1437,158 +1474,124 @@ impl Parser<'_> {
     /// A type annotation; with `type_trees` off, only its span is kept and nothing is
     /// allocated.
     fn type_ann(&mut self) -> PResult<Type> {
-        self.type_of(true)
-    }
-
-    /// A type, where `unions` says whether a top-level `A | B` is allowed (not between a
-    /// closure's `|...|`, nor after `as`, where `|` is an operator).
-    fn type_of(&mut self, unions: bool) -> PResult<Type> {
-        let start = self.tok.span.start;
-        let first = self.type_suffixed(unions)?;
-        if !unions || !self.is(Punct::Pipe) {
-            return Ok(first);
-        }
-        let mut members = Vec::new();
-        self.push_member(&mut members, first);
-        while self.eat(Punct::Pipe)? {
-            let t = self.type_suffixed(unions)?;
-            self.push_member(&mut members, t);
-        }
-        Ok(self.make_type(start, || TypeKind::Union(members)))
+        self.type_of(TypeCtx::ANY)
     }
 
     /// A function's result type: a type, `...T` (any number of `T`s), or a tuple whose last
     /// item may be `...T`, as in `(bool, ...any)`.
-    fn result_type(&mut self, unions: bool) -> PResult<Type> {
-        if self.is(Punct::DotDotDot) {
-            return self.rest_type();
+    fn result_type(&mut self) -> PResult<Type> {
+        let dots = self.rest_dots()?;
+        let result = dots.is_none();
+        let t = self.type_of(TypeCtx {
+            result,
+            ..TypeCtx::ANY
+        })?;
+        Ok(self.rest_type(dots, t))
+    }
+
+    /// A type. The types around the current token are kept in `outer`, not on the native
+    /// stack, so nesting is not limited by it.
+    fn type_of(&mut self, ctx: TypeCtx) -> PResult<Type> {
+        let mut outer: Vec<(TypeLevel, OpenType)> = Vec::new();
+        let mut level = TypeLevel::new(self.tok.span.start, ctx);
+        loop {
+            let mut step = self.type_primary(level.ctx)?;
+            loop {
+                let t = match step {
+                    TypeStep::Done(t) => t,
+                    TypeStep::Open(open, ctx) => {
+                        outer.push((level, open));
+                        if self.tasks.len() + outer.len() > self.max_depth {
+                            return Err(self.too_deep());
+                        }
+                        level = TypeLevel::new(self.tok.span.start, ctx);
+                        break;
+                    }
+                };
+                let t = self.optional_suffixes(t, outer.len())?;
+                if level.ctx.unions && self.eat(Punct::Pipe)? {
+                    self.push_member(level.members.get_or_insert_with(Vec::new), t);
+                    level.ctx = TypeCtx::ANY;
+                    break;
+                }
+                let t = match level.members.take() {
+                    None => t,
+                    Some(mut members) => {
+                        self.push_member(&mut members, t);
+                        self.make_type(level.start, || TypeKind::Union(members))
+                    }
+                };
+                let Some((around, open)) = outer.pop() else {
+                    return Ok(t);
+                };
+                level = around;
+                step = self.type_part(open, t)?;
+            }
         }
-        // `type_primary` takes the flag, so only the outermost tuple sees it.
-        self.result_parens = true;
-        let t = self.type_of(unions);
-        self.result_parens = false;
-        t
     }
 
-    /// `...T`, at `...`.
-    fn rest_type(&mut self) -> PResult<Type> {
+    /// `...` before a type, if present: where it starts.
+    fn rest_dots(&mut self) -> PResult<Option<u32>> {
         let start = self.tok.span.start;
-        self.advance()?;
-        let t = self.type_ann()?;
-        Ok(self.make_type(start, || TypeKind::Rest(t)))
+        Ok(self.eat(Punct::DotDotDot)?.then_some(start))
     }
 
-    /// A type with any `?` suffixes.
-    fn type_suffixed(&mut self, unions: bool) -> PResult<Type> {
-        let start = self.tok.span.start;
-        let mut t = self.type_primary(unions)?;
+    /// `...T`, when `dots` says there was a `...`.
+    fn rest_type(&self, dots: Option<u32>, t: Type) -> Type {
+        match dots {
+            Some(start) => self.make_type(start, || TypeKind::Rest(t)),
+            None => t,
+        }
+    }
+
+    /// `t` with any `?` suffixes, inside `depth` other types.
+    fn optional_suffixes(&mut self, mut t: Type, mut depth: usize) -> PResult<Type> {
+        let start = t.span.start;
         while self.eat(Punct::Question)? {
+            depth += 1;
+            if self.tasks.len() + depth > self.max_depth {
+                return Err(self.too_deep());
+            }
             t = self.make_type(start, || TypeKind::Optional(t));
         }
         Ok(t)
     }
 
-    fn type_primary(&mut self, unions: bool) -> PResult<Type> {
-        self.enter()?;
+    /// A type without suffixes, or its start when it holds other types.
+    fn type_primary(&mut self, ctx: TypeCtx) -> PResult<TypeStep> {
         let start = self.tok.span.start;
-        let result = std::mem::take(&mut self.result_parens);
         let kind = match self.tok.kind {
             TokenKind::Punct(Punct::LParen) => {
                 self.advance()?;
-                let mut items = Vec::new();
-                let mut count = 0;
-                let mut trailing_comma = false;
-                while !self.is(Punct::RParen) {
-                    if result && self.is(Punct::DotDotDot) {
-                        // `(A, ...B)`: the rest is last.
-                        let t = self.rest_type()?;
-                        self.push_type(&mut items, t);
-                        count += 1;
-                        trailing_comma = self.eat(Punct::Comma)?;
-                        break;
-                    }
-                    let t = self.type_ann()?;
-                    self.push_type(&mut items, t);
-                    count += 1;
-                    trailing_comma = self.eat(Punct::Comma)?;
-                    if !trailing_comma {
-                        break;
-                    }
-                }
-                self.expect(Punct::RParen)?;
-                if count == 1 && !trailing_comma {
-                    // `(T)` groups, as in `(string | number)?`.
-                    self.leave();
-                    let inner = items.pop();
-                    return Ok(Type {
-                        span: self.span_from(start),
-                        kind: inner.and_then(|t| t.kind),
-                    });
-                }
-                TypeKind::Tuple(items)
+                return self.type_items(TypeItems {
+                    start,
+                    items: Vec::new(),
+                    count: 0,
+                    trailing_comma: false,
+                    result: ctx.result,
+                    dots: None,
+                });
             }
             TokenKind::Punct(Punct::LBracket) => {
                 self.advance()?;
-                let t = self.type_ann()?;
-                self.expect(Punct::RBracket)?;
-                TypeKind::Array(t)
+                return Ok(TypeStep::Open(OpenType::Array { start }, TypeCtx::ANY));
             }
             TokenKind::Punct(Punct::HashBrace) => {
                 self.advance()?;
                 if self.eat(Punct::LBracket)? {
-                    let key = self.type_ann()?;
-                    self.expect(Punct::RBracket)?;
-                    self.expect(Punct::Colon)?;
-                    let value = self.type_ann()?;
-                    self.expect(Punct::RBrace)?;
-                    TypeKind::Map { key, value }
-                } else {
-                    let mut fields = Vec::new();
-                    while !self.is(Punct::RBrace) {
-                        let name = match self.tok.kind {
-                            TokenKind::Str(sym) => {
-                                let span = self.tok.span;
-                                self.advance()?;
-                                Name { sym, span }
-                            }
-                            _ => self.member_name()?,
-                        };
-                        self.expect(Punct::Colon)?;
-                        let ty = self.type_ann()?;
-                        if self.type_trees {
-                            fields.push(RecordField { name, ty });
-                        }
-                        if !self.eat(Punct::Comma)? {
-                            break;
-                        }
-                    }
-                    self.expect(Punct::RBrace)?;
-                    TypeKind::Record(fields)
+                    return Ok(TypeStep::Open(OpenType::MapKey { start }, TypeCtx::ANY));
                 }
+                return self.record_fields(start, Vec::new());
             }
             TokenKind::Keyword(Keyword::Fn) => {
                 self.advance()?;
                 self.expect(Punct::LParen)?;
-                let mut params = Vec::new();
-                let mut rest = None;
-                while !self.is(Punct::RParen) {
-                    if self.eat(Punct::DotDotDot)? {
-                        rest = Some(self.type_ann()?);
-                        break;
-                    }
-                    let t = self.type_ann()?;
-                    self.push_type(&mut params, t);
-                    if !self.eat(Punct::Comma)? {
-                        break;
-                    }
-                }
-                self.expect(Punct::RParen)?;
-                let ret = if self.eat(Punct::Arrow)? {
-                    Some(self.result_type(unions)?)
-                } else {
-                    None
-                };
-                TypeKind::Fn { params, rest, ret }
+                return self.fn_type_params(OpenFnType {
+                    start,
+                    unions: ctx.unions,
+                    params: Vec::new(),
+                    rest: None,
+                });
             }
             TokenKind::Keyword(Keyword::Nil) => {
                 self.advance()?;
@@ -1610,13 +1613,201 @@ impl Parser<'_> {
                         segments.push(seg);
                     }
                 }
-                let args = self.type_args()?;
+                if self.eat(Punct::Lt)? {
+                    return self.path_args(start, segments, Vec::new());
+                }
+                let args = Vec::new();
                 TypeKind::Path { segments, args }
             }
             _ => return Err(self.expected("a type")),
         };
-        self.leave();
-        Ok(self.make_type(start, || kind))
+        Ok(self.type_done(start, || kind))
+    }
+
+    /// Goes on with `open`, whose part `t` is parsed.
+    fn type_part(&mut self, open: OpenType, t: Type) -> PResult<TypeStep> {
+        match open {
+            OpenType::Items(mut open) => {
+                let rest = open.dots.is_some();
+                let t = self.rest_type(open.dots.take(), t);
+                self.push_type(&mut open.items, t);
+                open.count += 1;
+                open.trailing_comma = self.eat(Punct::Comma)?;
+                if open.trailing_comma && !rest {
+                    return self.type_items(open);
+                }
+                self.type_items_end(open)
+            }
+            OpenType::Array { start } => {
+                self.expect(Punct::RBracket)?;
+                Ok(self.type_done(start, || TypeKind::Array(t)))
+            }
+            OpenType::MapKey { start } => {
+                self.expect(Punct::RBracket)?;
+                self.expect(Punct::Colon)?;
+                let open = OpenType::MapValue { start, key: t };
+                Ok(TypeStep::Open(open, TypeCtx::ANY))
+            }
+            OpenType::MapValue { start, key } => {
+                self.expect(Punct::RBrace)?;
+                Ok(self.type_done(start, || TypeKind::Map { key, value: t }))
+            }
+            OpenType::Record {
+                start,
+                mut fields,
+                name,
+            } => {
+                if self.type_trees {
+                    fields.push(RecordField { name, ty: t });
+                }
+                if self.eat(Punct::Comma)? {
+                    return self.record_fields(start, fields);
+                }
+                self.record_end(start, fields)
+            }
+            OpenType::PathArgs {
+                start,
+                segments,
+                mut args,
+            } => {
+                self.push_type(&mut args, t);
+                if self.eat(Punct::Comma)? {
+                    return self.path_args(start, segments, args);
+                }
+                self.path_args_end(start, segments, args)
+            }
+            OpenType::FnParam(mut f) => {
+                self.push_type(&mut f.params, t);
+                if self.eat(Punct::Comma)? {
+                    return self.fn_type_params(f);
+                }
+                self.fn_type_result(f)
+            }
+            OpenType::FnRest(mut f) => {
+                f.rest = Some(t);
+                self.fn_type_result(f)
+            }
+            OpenType::FnResult(f, dots) => {
+                let ret = Some(self.rest_type(dots, t));
+                Ok(self.fn_type_end(f, ret))
+            }
+        }
+    }
+
+    /// The next of the types in parentheses, or their end.
+    fn type_items(&mut self, mut open: TypeItems) -> PResult<TypeStep> {
+        if self.is(Punct::RParen) {
+            return self.type_items_end(open);
+        }
+        if open.result {
+            // `(A, ...B)`: the rest is last.
+            open.dots = self.rest_dots()?;
+        }
+        Ok(TypeStep::Open(OpenType::Items(open), TypeCtx::ANY))
+    }
+
+    fn type_items_end(&mut self, mut open: TypeItems) -> PResult<TypeStep> {
+        self.expect(Punct::RParen)?;
+        if open.count == 1 && !open.trailing_comma {
+            // `(T)` groups, as in `(string | number)?`.
+            let inner = open.items.pop();
+            return Ok(TypeStep::Done(Type {
+                span: self.span_from(open.start),
+                kind: inner.and_then(|mut t| t.kind.take()),
+            }));
+        }
+        Ok(self.type_done(open.start, || TypeKind::Tuple(open.items)))
+    }
+
+    /// The next field of a record type, or its end.
+    fn record_fields(&mut self, start: u32, fields: Vec<RecordField>) -> PResult<TypeStep> {
+        if self.is(Punct::RBrace) {
+            return self.record_end(start, fields);
+        }
+        let name = match self.tok.kind {
+            TokenKind::Str(sym) => {
+                let span = self.tok.span;
+                self.advance()?;
+                Name { sym, span }
+            }
+            _ => self.member_name()?,
+        };
+        self.expect(Punct::Colon)?;
+        let open = OpenType::Record {
+            start,
+            fields,
+            name,
+        };
+        Ok(TypeStep::Open(open, TypeCtx::ANY))
+    }
+
+    fn record_end(&mut self, start: u32, fields: Vec<RecordField>) -> PResult<TypeStep> {
+        self.expect(Punct::RBrace)?;
+        Ok(self.type_done(start, || TypeKind::Record(fields)))
+    }
+
+    /// The next generic argument of a path, or their end.
+    fn path_args(&mut self, start: u32, segments: Vec<Name>, args: Vec<Type>) -> PResult<TypeStep> {
+        if self.is(Punct::Gt) || self.is(Punct::Shr) {
+            return self.path_args_end(start, segments, args);
+        }
+        let open = OpenType::PathArgs {
+            start,
+            segments,
+            args,
+        };
+        Ok(TypeStep::Open(open, TypeCtx::ANY))
+    }
+
+    fn path_args_end(
+        &mut self,
+        start: u32,
+        segments: Vec<Name>,
+        args: Vec<Type>,
+    ) -> PResult<TypeStep> {
+        self.expect_gt()?;
+        Ok(self.type_done(start, || TypeKind::Path { segments, args }))
+    }
+
+    /// The next parameter of a function type, or what follows them.
+    fn fn_type_params(&mut self, f: OpenFnType) -> PResult<TypeStep> {
+        if self.is(Punct::RParen) {
+            return self.fn_type_result(f);
+        }
+        let open = match self.eat(Punct::DotDotDot)? {
+            true => OpenType::FnRest(f),
+            false => OpenType::FnParam(f),
+        };
+        Ok(TypeStep::Open(open, TypeCtx::ANY))
+    }
+
+    /// `) [-> R]` of a function type.
+    fn fn_type_result(&mut self, f: OpenFnType) -> PResult<TypeStep> {
+        self.expect(Punct::RParen)?;
+        if !self.eat(Punct::Arrow)? {
+            return Ok(self.fn_type_end(f, None));
+        }
+        let dots = self.rest_dots()?;
+        let ctx = match dots {
+            Some(_) => TypeCtx::ANY,
+            None => TypeCtx {
+                unions: f.unions,
+                result: true,
+            },
+        };
+        Ok(TypeStep::Open(OpenType::FnResult(f, dots), ctx))
+    }
+
+    fn fn_type_end(&self, f: OpenFnType, ret: Option<Type>) -> TypeStep {
+        self.type_done(f.start, || TypeKind::Fn {
+            params: f.params,
+            rest: f.rest,
+            ret,
+        })
+    }
+
+    fn type_done(&self, start: u32, kind: impl FnOnce() -> TypeKind) -> TypeStep {
+        TypeStep::Done(self.make_type(start, kind))
     }
 
     /// `<A, B>` generic arguments, if present.
@@ -1665,25 +1856,59 @@ impl Parser<'_> {
 
     // ---- patterns -----------------------------------------------------------------------------
 
+    /// A pattern. The patterns around the current token are kept in `outer`, not on the native
+    /// stack, so nesting is not limited by it.
     fn pattern(&mut self) -> PResult<Pat> {
+        let mut outer: Vec<(PatLevel, OpenPat)> = Vec::new();
+        let mut level = self.pat_level()?;
+        loop {
+            let mut step = self.pat_primary()?;
+            loop {
+                let pat = match step {
+                    PatStep::Done(pat) => pat,
+                    PatStep::Open(open) => {
+                        outer.push((level, open));
+                        if self.tasks.len() + outer.len() > self.max_depth {
+                            return Err(self.too_deep());
+                        }
+                        level = self.pat_level()?;
+                        break;
+                    }
+                };
+                if self.eat(Punct::Pipe)? {
+                    level.alts.push(pat);
+                    break;
+                }
+                let pat = if level.alts.is_empty() {
+                    pat
+                } else {
+                    level.alts.push(pat);
+                    Pat {
+                        kind: PatKind::Or(level.alts),
+                        span: self.span_from(level.start),
+                    }
+                };
+                let Some((around, open)) = outer.pop() else {
+                    return Ok(pat);
+                };
+                level = around;
+                step = self.pat_part(open, pat)?;
+            }
+        }
+    }
+
+    /// The start of a pattern: an optional `|`.
+    fn pat_level(&mut self) -> PResult<PatLevel> {
         let start = self.tok.span.start;
         self.eat(Punct::Pipe)?;
-        let first = self.pattern_single()?;
-        if !self.is(Punct::Pipe) {
-            return Ok(first);
-        }
-        let mut alts = vec![first];
-        while self.eat(Punct::Pipe)? {
-            alts.push(self.pattern_single()?);
-        }
-        Ok(Pat {
-            kind: PatKind::Or(alts),
-            span: self.span_from(start),
+        Ok(PatLevel {
+            start,
+            alts: Vec::new(),
         })
     }
 
-    fn pattern_single(&mut self) -> PResult<Pat> {
-        self.enter()?;
+    /// One alternative of a pattern, or its start when it holds other patterns.
+    fn pat_primary(&mut self) -> PResult<PatStep> {
         let start = self.tok.span.start;
         let kind = match self.tok.kind {
             TokenKind::Ident(s) if s == self.sym_underscore => {
@@ -1700,36 +1925,27 @@ impl Parser<'_> {
             }
             TokenKind::Ident(_) | TokenKind::Keyword(Keyword::SelfType) => {
                 let path = self.path_expr()?;
-                if self.is(Punct::LBrace) {
-                    self.struct_pattern(path)?
-                } else {
-                    match path.kind {
-                        ExprKind::Name(sym) => PatKind::Bind {
-                            name: Name {
-                                sym,
-                                span: path.span,
-                            },
-                            mutable: false,
+                if self.eat(Punct::LBrace)? {
+                    return self.pat_fields(OpenStructPat {
+                        start,
+                        path,
+                        fields: Vec::new(),
+                    });
+                }
+                match path.kind {
+                    ExprKind::Name(sym) => PatKind::Bind {
+                        name: Name {
+                            sym,
+                            span: path.span,
                         },
-                        _ => PatKind::Path(path),
-                    }
+                        mutable: false,
+                    },
+                    _ => PatKind::Path(path),
                 }
             }
             TokenKind::Punct(Punct::LParen) => {
                 self.advance()?;
-                let mut items = Vec::new();
-                while !self.is(Punct::RParen) {
-                    items.push(self.pattern()?);
-                    if !self.eat(Punct::Comma)? {
-                        break;
-                    }
-                }
-                self.expect(Punct::RParen)?;
-                if items.len() == 1 {
-                    self.leave();
-                    return Ok(items.pop().expect("one pattern"));
-                }
-                PatKind::Tuple(items)
+                return self.pat_items(start, Vec::new());
             }
             _ => {
                 let lit = self.literal_pattern()?;
@@ -1747,11 +1963,81 @@ impl Parser<'_> {
                 }
             }
         };
-        self.leave();
-        Ok(Pat {
-            kind,
-            span: self.span_from(start),
-        })
+        Ok(self.pat_done(start, kind))
+    }
+
+    /// Goes on with `open`, whose part `pat` is parsed.
+    fn pat_part(&mut self, open: OpenPat, pat: Pat) -> PResult<PatStep> {
+        match open {
+            OpenPat::Items { start, mut items } => {
+                items.push(pat);
+                if self.eat(Punct::Comma)? {
+                    return self.pat_items(start, items);
+                }
+                self.pat_items_end(start, items)
+            }
+            OpenPat::Field(mut open, name) => {
+                let pat = Some(pat);
+                open.fields.push(FieldPat { name, pat });
+                if self.eat(Punct::Comma)? {
+                    return self.pat_fields(open);
+                }
+                self.pat_fields_end(open, false)
+            }
+        }
+    }
+
+    /// The next of the patterns in parentheses, or their end.
+    fn pat_items(&mut self, start: u32, items: Vec<Pat>) -> PResult<PatStep> {
+        if self.is(Punct::RParen) {
+            return self.pat_items_end(start, items);
+        }
+        Ok(PatStep::Open(OpenPat::Items { start, items }))
+    }
+
+    fn pat_items_end(&mut self, start: u32, mut items: Vec<Pat>) -> PResult<PatStep> {
+        self.expect(Punct::RParen)?;
+        if items.len() == 1 {
+            return Ok(PatStep::Done(items.pop().expect("one pattern")));
+        }
+        Ok(self.pat_done(start, PatKind::Tuple(items)))
+    }
+
+    /// The fields of a struct pattern up to the next one with a pattern, or its end.
+    fn pat_fields(&mut self, mut open: OpenStructPat) -> PResult<PatStep> {
+        while !self.is(Punct::RBrace) {
+            if self.eat(Punct::DotDot)? {
+                return self.pat_fields_end(open, true);
+            }
+            let keyword = matches!(self.tok.kind, TokenKind::Keyword(_));
+            let name = self.member_name()?;
+            if self.eat(Punct::Colon)? {
+                return Ok(PatStep::Open(OpenPat::Field(open, name)));
+            }
+            if keyword {
+                return Err(self.keyword_binding(name));
+            }
+            open.fields.push(FieldPat { name, pat: None });
+            if !self.eat(Punct::Comma)? {
+                break;
+            }
+        }
+        self.pat_fields_end(open, false)
+    }
+
+    fn pat_fields_end(&mut self, open: OpenStructPat, rest: bool) -> PResult<PatStep> {
+        self.expect(Punct::RBrace)?;
+        let kind = PatKind::Struct {
+            path: open.path,
+            fields: open.fields,
+            rest,
+        };
+        Ok(self.pat_done(open.start, kind))
+    }
+
+    fn pat_done(&self, start: u32, kind: PatKind) -> PatStep {
+        let span = self.span_from(start);
+        PatStep::Done(Pat { kind, span })
     }
 
     fn literal_pattern(&mut self) -> PResult<Expr> {
@@ -1776,33 +2062,6 @@ impl Parser<'_> {
             kind,
             span: self.span_from(start),
         })
-    }
-
-    fn struct_pattern(&mut self, path: Expr) -> PResult<PatKind> {
-        self.expect(Punct::LBrace)?;
-        let mut fields = Vec::new();
-        let mut rest = false;
-        while !self.is(Punct::RBrace) {
-            if self.eat(Punct::DotDot)? {
-                rest = true;
-                break;
-            }
-            let keyword = matches!(self.tok.kind, TokenKind::Keyword(_));
-            let name = self.member_name()?;
-            let pat = if self.eat(Punct::Colon)? {
-                Some(self.pattern()?)
-            } else if keyword {
-                return Err(self.keyword_binding(name));
-            } else {
-                None
-            };
-            fields.push(FieldPat { name, pat });
-            if !self.eat(Punct::Comma)? {
-                break;
-            }
-        }
-        self.expect(Punct::RBrace)?;
-        Ok(PatKind::Struct { path, fields, rest })
     }
 
     /// `Name`, `Self` or `a::b::c` (for patterns and struct literals).
@@ -1839,34 +2098,43 @@ impl Parser<'_> {
 
     // ---- expressions --------------------------------------------------------------------------
 
-    fn expr(&mut self) -> PResult<Expr> {
-        self.expr_ctx(Ctx::Normal)
+    /// An expression, including a trailing range (`a..b`).
+    fn expr(
+        &mut self,
+        then: impl FnOnce(&mut Self, Expr) -> PResult<Next> + 'static,
+    ) -> PResult<Next> {
+        self.expr_ctx(Ctx::Normal, then)
     }
 
-    /// A full expression, including a trailing range (`a..b`).
-    fn expr_ctx(&mut self, ctx: Ctx) -> PResult<Expr> {
-        let start = self.tok.span.start;
-        let lhs = self.binary(0, ctx)?;
-        if self.is(Punct::DotDot) || self.is(Punct::DotDotEq) {
-            return self.range(start, lhs, ctx);
+    fn expr_ctx(
+        &mut self,
+        ctx: Ctx,
+        then: impl FnOnce(&mut Self, Expr) -> PResult<Next> + 'static,
+    ) -> PResult<Next> {
+        self.then(then);
+        Ok(Next::Expr(ctx))
+    }
+
+    /// The expressions up to `close`, separated by commas.
+    fn list(
+        &mut self,
+        close: Punct,
+        then: impl FnOnce(&mut Self, Items) -> PResult<Next> + 'static,
+    ) -> PResult<Next> {
+        let items = Vec::new();
+        if self.eat(close)? {
+            let trailing_comma = false;
+            return then(
+                self,
+                Items {
+                    items,
+                    trailing_comma,
+                },
+            );
         }
-        Ok(lhs)
-    }
-
-    /// `lhs..end` or `lhs..=end`, at the operator. Out of line, like the other rare parts of
-    /// the expression functions, to keep the frames that nested expressions repeat small.
-    fn range(&mut self, start: u32, lhs: Expr, ctx: Ctx) -> PResult<Expr> {
-        let inclusive = self.is(Punct::DotDotEq);
-        self.advance()?;
-        let end = self.binary(0, ctx)?;
-        Ok(Expr {
-            kind: ExprKind::Range {
-                start: Box::new(lhs),
-                end: Box::new(end),
-                inclusive,
-            },
-            span: self.span_from(start),
-        })
+        let then = Box::new(then);
+        self.tasks.push(Task::List { items, close, then });
+        Ok(Next::Expr(Ctx::Normal))
     }
 
     fn binop(&self) -> Option<BinOp> {
@@ -1899,36 +2167,68 @@ impl Parser<'_> {
         })
     }
 
-    fn binary(&mut self, min_bp: u8, ctx: Ctx) -> PResult<Expr> {
-        self.enter()?;
-        let start = self.tok.span.start;
-        let mut lhs = self.unary(ctx)?;
-        let mut last_cmp: Option<BinOp> = None;
-        loop {
-            if self.is_kw(Keyword::As) {
-                if AS_POWER < min_bp {
-                    break;
-                }
-                lhs = self.cast(lhs, start)?;
-                continue;
-            }
-            let Some(op) = self.binop() else {
-                break;
-            };
-            let (l, r) = op.binding_power();
-            if l < min_bp {
-                break;
-            }
-            if op.is_comparison() {
-                if let Some(prev) = last_cmp {
-                    return Err(self.chained_comparison(op, prev));
-                }
-                last_cmp = Some(op);
-            }
-            lhs = self.binary_rhs(start, lhs, op, r, ctx)?;
+    /// Operators that bind at least as tightly as `min_bp`, from the first operand on, and a
+    /// range operator if one may follow (`range`).
+    fn level(&mut self, min_bp: u8, ctx: Ctx, range: bool) -> PResult<Next> {
+        self.tasks.push(Task::Operators(Level {
+            start: self.tok.span.start,
+            min_bp,
+            last_cmp: None,
+            ctx,
+            range,
+        }));
+        self.operand(ctx)
+    }
+
+    /// The operators of `level` after `lhs`, up to the next one that needs an operand.
+    fn operators(&mut self, mut level: Level, mut lhs: Expr) -> PResult<Next> {
+        while self.is_kw(Keyword::As) && AS_POWER >= level.min_bp {
+            lhs = self.cast(lhs, level.start)?;
         }
-        self.leave();
-        Ok(lhs)
+        match self.binop() {
+            Some(op) if op.binding_power().0 >= level.min_bp && !self.is_kw(Keyword::As) => {
+                if op.is_comparison() {
+                    if let Some(prev) = level.last_cmp {
+                        return Err(self.chained_comparison(op, prev));
+                    }
+                    level.last_cmp = Some(op);
+                }
+                let op_at = self.tok.span.start;
+                self.advance()?;
+                self.tasks.push(Task::Rhs {
+                    level,
+                    lhs: Box::new(lhs),
+                    op,
+                    op_at,
+                });
+                Ok(Next::Binary(op.binding_power().1, level.ctx))
+            }
+            _ if level.range && (self.is(Punct::DotDot) || self.is(Punct::DotDotEq)) => {
+                self.range(level, lhs)
+            }
+            _ => Ok(Next::Give(lhs)),
+        }
+    }
+
+    /// `lhs..end` or `lhs..=end`, at the operator.
+    fn range(&mut self, level: Level, lhs: Expr) -> PResult<Next> {
+        let inclusive = self.is(Punct::DotDotEq);
+        self.advance()?;
+        self.then(move |p, end| {
+            let kind = ExprKind::Range {
+                start: Box::new(lhs),
+                end: Box::new(end),
+                inclusive,
+            };
+            p.give_expr(level.start, kind)
+        });
+        Ok(Next::Binary(0, level.ctx))
+    }
+
+    /// The expression being parsed is `kind`, from `start` to here.
+    fn give_expr(&mut self, start: u32, kind: ExprKind) -> PResult<Next> {
+        let span = self.span_from(start);
+        Ok(Next::Give(Expr { kind, span }))
     }
 
     #[cold]
@@ -1943,24 +2243,7 @@ impl Parser<'_> {
         )
     }
 
-    /// `lhs op rhs`, at `op`, where `rhs` binds at `r`.
-    fn binary_rhs(&mut self, start: u32, lhs: Expr, op: BinOp, r: u8, ctx: Ctx) -> PResult<Expr> {
-        let op_at = self.tok.span.start;
-        self.advance()?;
-        let rhs = self.binary(r, ctx)?;
-        Ok(Expr {
-            kind: ExprKind::Binary {
-                op,
-                op_at,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            },
-            span: self.span_from(start),
-        })
-    }
-
-    /// `lhs as T` or `lhs as? T`, at `as`. Out of line, to keep `binary`'s frame small for
-    /// deeply nested expressions.
+    /// `lhs as T` or `lhs as? T`, at `as`.
     #[inline(never)]
     fn cast(&mut self, lhs: Expr, start: u32) -> PResult<Expr> {
         // `|` after the type is the operator: `x as int | 1`.
@@ -1969,7 +2252,10 @@ impl Parser<'_> {
         let optional = self.eat(Punct::Question)?;
         // The cast runs, so its target's tree is always built.
         let trees = std::mem::replace(&mut self.type_trees, true);
-        let ty = self.type_of(false);
+        let ty = self.type_of(TypeCtx {
+            unions: false,
+            ..TypeCtx::ANY
+        });
         self.type_trees = trees;
         Ok(Expr {
             kind: ExprKind::As {
@@ -1981,206 +2267,203 @@ impl Parser<'_> {
         })
     }
 
-    fn unary(&mut self, ctx: Ctx) -> PResult<Expr> {
+    /// An operand with its prefix operators and suffixes.
+    fn operand(&mut self, ctx: Ctx) -> PResult<Next> {
         let start = self.tok.span.start;
         let op = match self.tok.kind {
-            TokenKind::Punct(Punct::Minus) => Some(UnOp::Neg),
-            TokenKind::Punct(Punct::Bang) => Some(UnOp::Not),
-            TokenKind::Punct(Punct::Hash) => Some(UnOp::Len),
-            TokenKind::Punct(Punct::Tilde) => Some(UnOp::BNot),
-            _ => None,
+            TokenKind::Punct(Punct::Minus) => UnOp::Neg,
+            TokenKind::Punct(Punct::Bang) => UnOp::Not,
+            TokenKind::Punct(Punct::Hash) => UnOp::Len,
+            TokenKind::Punct(Punct::Tilde) => UnOp::BNot,
+            TokenKind::Punct(Punct::DotDotDot) => {
+                self.advance()?;
+                self.then(move |p, e| p.give_expr(start, ExprKind::Spread(Box::new(e))));
+                return Ok(Next::Operand(ctx));
+            }
+            _ if self.starts_atom() => return self.atom(ctx),
+            _ => {
+                self.tasks.push(Task::Suffixes(ctx));
+                return self.primary();
+            }
         };
-        if let Some(op) = op {
-            return self.prefix_op(start, op, ctx);
-        }
-        if self.is(Punct::DotDotDot) {
-            return self.spread(start, ctx);
-        }
-        let e = self.primary(ctx)?;
-        self.postfix(e, ctx)
-    }
-
-    /// `op expr`, at the operator.
-    fn prefix_op(&mut self, start: u32, op: UnOp, ctx: Ctx) -> PResult<Expr> {
         self.advance()?;
-        let expr = self.binary(UNARY_POWER, ctx)?;
-        Ok(Expr {
-            kind: ExprKind::Unary {
-                op,
-                expr: Box::new(expr),
-            },
-            span: self.span_from(start),
-        })
+        self.then(move |p, e| {
+            let expr = Box::new(e);
+            p.give_expr(start, ExprKind::Unary { op, expr })
+        });
+        Ok(Next::Binary(UNARY_POWER, ctx))
     }
 
-    /// `...expr`, at `...`.
-    fn spread(&mut self, start: u32, ctx: Ctx) -> PResult<Expr> {
-        self.advance()?;
-        let expr = self.unary(ctx)?;
-        Ok(Expr {
-            kind: ExprKind::Spread(Box::new(expr)),
-            span: self.span_from(start),
-        })
-    }
-
-    /// Field and method accesses, paths, calls, indexing and `?` after `e`. Each suffix is
-    /// parsed out of line to keep this frame, which nested calls repeat, small.
-    fn postfix(&mut self, mut e: Expr, ctx: Ctx) -> PResult<Expr> {
+    /// Field and method accesses, paths, calls, indexing and `?` after `e`.
+    fn suffixes(&mut self, mut e: Expr, ctx: Ctx) -> PResult<Next> {
         loop {
-            e = match self.tok.kind {
-                TokenKind::Punct(Punct::Dot) => self.member_suffix(e),
-                TokenKind::Punct(Punct::ColonColon) => self.path_suffix(e, ctx),
-                TokenKind::Punct(Punct::LParen) => self.call_suffix(e),
-                TokenKind::Punct(Punct::LBracket) => self.index_suffix(e),
-                TokenKind::Punct(Punct::Question) => self.try_suffix(e),
-                _ => return Ok(e),
-            }?;
-        }
-    }
-
-    /// `e?`, at `?`.
-    fn try_suffix(&mut self, e: Expr) -> PResult<Expr> {
-        self.advance()?;
-        Ok(Expr {
-            span: self.span_from(e.span.start),
-            kind: ExprKind::Try(Box::new(e)),
-        })
-    }
-
-    /// `e.name` or `e.name(args)`, at `.`.
-    fn member_suffix(&mut self, e: Expr) -> PResult<Expr> {
-        let start = e.span.start;
-        self.advance()?;
-        let name = self.member_name()?;
-        if self.is(Punct::LParen) {
-            let args_at = self.tok.span.start;
-            let args = self.call_args()?;
-            return Ok(Expr {
-                kind: ExprKind::MethodCall {
-                    obj: Box::new(e),
-                    name,
-                    args,
-                    args_at,
-                },
-                span: self.span_from(start),
-            });
-        }
-        Ok(Expr {
-            kind: ExprKind::Field {
-                obj: Box::new(e),
-                name,
-            },
-            span: self.span_from(start),
-        })
-    }
-
-    /// `e::name`, or the struct literal `e::name { ... }`, at `::`.
-    fn path_suffix(&mut self, e: Expr, ctx: Ctx) -> PResult<Expr> {
-        let start = e.span.start;
-        self.advance()?;
-        if self.is(Punct::Lt) {
-            return Err(self.error(
-                self.tok.span,
-                "generic arguments are only allowed in type annotations",
-            ));
-        }
-        let name = self.member_name()?;
-        let e = Expr {
-            kind: ExprKind::Path {
-                base: Box::new(e),
-                name,
-            },
-            span: self.span_from(start),
-        };
-        if self.is(Punct::LBrace) && ctx == Ctx::Normal {
-            return self.struct_lit(e);
-        }
-        Ok(e)
-    }
-
-    /// `e(args)`, at `(`.
-    fn call_suffix(&mut self, e: Expr) -> PResult<Expr> {
-        let start = e.span.start;
-        let args_at = self.tok.span.start;
-        let args = self.call_args()?;
-        Ok(Expr {
-            kind: ExprKind::Call {
-                callee: Box::new(e),
-                args,
-                args_at,
-            },
-            span: self.span_from(start),
-        })
-    }
-
-    /// `e[key]`, at `[`.
-    fn index_suffix(&mut self, e: Expr) -> PResult<Expr> {
-        let start = e.span.start;
-        self.advance()?;
-        let key = self.expr()?;
-        self.expect(Punct::RBracket)?;
-        Ok(Expr {
-            kind: ExprKind::Index {
-                obj: Box::new(e),
-                key: Box::new(key),
-            },
-            span: self.span_from(start),
-        })
-    }
-
-    fn call_args(&mut self) -> PResult<Vec<Expr>> {
-        self.expect(Punct::LParen)?;
-        let mut args = Vec::new();
-        while !self.is(Punct::RParen) {
-            args.push(self.expr()?);
-            if !self.eat(Punct::Comma)? {
-                break;
+            let start = e.span.start;
+            let kind = match self.tok.kind {
+                TokenKind::Punct(Punct::Dot) => {
+                    self.advance()?;
+                    let name = self.member_name()?;
+                    let obj = Box::new(e);
+                    if self.is(Punct::LParen) {
+                        return self.call(start, ctx, move |args, args_at| ExprKind::MethodCall {
+                            obj,
+                            name,
+                            args,
+                            args_at,
+                        });
+                    }
+                    ExprKind::Field { obj, name }
+                }
+                TokenKind::Punct(Punct::ColonColon) => {
+                    self.advance()?;
+                    if self.is(Punct::Lt) {
+                        return Err(self.error(
+                            self.tok.span,
+                            "generic arguments are only allowed in type annotations",
+                        ));
+                    }
+                    let name = self.member_name()?;
+                    let base = Box::new(e);
+                    ExprKind::Path { base, name }
+                }
+                TokenKind::Punct(Punct::LParen) => {
+                    let callee = Box::new(e);
+                    return self.call(start, ctx, move |args, args_at| ExprKind::Call {
+                        callee,
+                        args,
+                        args_at,
+                    });
+                }
+                TokenKind::Punct(Punct::LBracket) => return self.index_suffix(e, ctx),
+                TokenKind::Punct(Punct::Question) => {
+                    self.advance()?;
+                    ExprKind::Try(Box::new(e))
+                }
+                _ => return Ok(Next::Give(e)),
+            };
+            let span = self.span_from(start);
+            e = Expr { kind, span };
+            if self.is(Punct::LBrace)
+                && ctx == Ctx::Normal
+                && matches!(e.kind, ExprKind::Path { .. })
+            {
+                return self.struct_lit(e);
             }
         }
-        self.expect(Punct::RParen)?;
-        Ok(args)
     }
 
-    fn struct_lit(&mut self, path: Expr) -> PResult<Expr> {
-        let start = path.span.start;
-        self.expect(Punct::LBrace)?;
-        let mut fields = Vec::new();
+    /// A call's arguments, at `(`, and the suffixes after it.
+    fn call(
+        &mut self,
+        start: u32,
+        ctx: Ctx,
+        kind: impl FnOnce(Vec<Expr>, u32) -> ExprKind + 'static,
+    ) -> PResult<Next> {
+        let args_at = self.tok.span.start;
+        self.advance()?;
+        self.list(Punct::RParen, move |p, args| {
+            let kind = kind(args.items, args_at);
+            let span = p.span_from(start);
+            Ok(Next::Suffixes(Expr { kind, span }, ctx))
+        })
+    }
+
+    /// `e[key]`, at `[`, and the suffixes after it.
+    fn index_suffix(&mut self, e: Expr, ctx: Ctx) -> PResult<Next> {
+        self.advance()?;
+        self.expr(move |p, key| {
+            p.expect(Punct::RBracket)?;
+            let span = p.span_from(e.span.start);
+            let kind = ExprKind::Index {
+                obj: Box::new(e),
+                key: Box::new(key),
+            };
+            Ok(Next::Suffixes(Expr { kind, span }, ctx))
+        })
+    }
+
+    /// `path { field: value, ... }`, at `{`, and the suffixes after it.
+    fn struct_lit(&mut self, path: Expr) -> PResult<Next> {
+        self.advance()?;
+        self.struct_fields(path, Vec::new())
+    }
+
+    /// The fields of a struct literal up to the next one with a value, or its end.
+    fn struct_fields(&mut self, path: Expr, mut fields: Vec<FieldInit>) -> PResult<Next> {
         while !self.is(Punct::RBrace) {
             let keyword = matches!(self.tok.kind, TokenKind::Keyword(_));
             let name = self.member_name()?;
-            let value = if self.eat(Punct::Colon)? {
-                Some(self.expr()?)
-            } else if keyword {
+            if self.eat(Punct::Colon)? {
+                return self.expr(move |p, value| {
+                    let value = Some(value);
+                    fields.push(FieldInit { name, value });
+                    if p.eat(Punct::Comma)? {
+                        return p.struct_fields(path, fields);
+                    }
+                    p.struct_lit_end(path, fields)
+                });
+            }
+            if keyword {
                 return Err(self.keyword_binding(name));
-            } else {
-                None
-            };
-            fields.push(FieldInit { name, value });
+            }
+            fields.push(FieldInit { name, value: None });
             if !self.eat(Punct::Comma)? {
                 break;
             }
         }
-        self.expect(Punct::RBrace)?;
-        Ok(Expr {
-            kind: ExprKind::StructLit {
-                path: Box::new(path),
-                fields,
-            },
-            span: self.span_from(start),
-        })
+        self.struct_lit_end(path, fields)
     }
 
-    /// A primary expression. Each kind is parsed out of line so that this frame, which every
-    /// level of a nested expression passes through, stays small (in debug builds especially).
-    fn primary(&mut self, ctx: Ctx) -> PResult<Expr> {
-        self.enter()?;
-        let e = match self.tok.kind {
+    fn struct_lit_end(&mut self, path: Expr, fields: Vec<FieldInit>) -> PResult<Next> {
+        self.expect(Punct::RBrace)?;
+        let span = self.span_from(path.span.start);
+        let path = Box::new(path);
+        let kind = ExprKind::StructLit { path, fields };
+        Ok(Next::Suffixes(Expr { kind, span }, Ctx::Normal))
+    }
+
+    /// Whether the current token doesn't start one of the constructs of [`Self::primary`].
+    fn starts_atom(&self) -> bool {
+        !matches!(
+            self.tok.kind,
+            TokenKind::Punct(
+                Punct::LParen
+                    | Punct::LBracket
+                    | Punct::LBrace
+                    | Punct::HashBrace
+                    | Punct::Pipe
+                    | Punct::PipePipe
+            ) | TokenKind::Keyword(
+                Keyword::If
+                    | Keyword::Match
+                    | Keyword::Loop
+                    | Keyword::While
+                    | Keyword::For
+                    | Keyword::Return
+                    | Keyword::Break
+                    | Keyword::Continue
+            ) | TokenKind::Label(_)
+                | TokenKind::Template(_)
+        )
+    }
+
+    /// An operand that holds other expressions or blocks, without suffixes.
+    fn primary(&mut self) -> PResult<Next> {
+        match self.tok.kind {
             TokenKind::Punct(Punct::LParen) => self.paren_expr(),
-            TokenKind::Punct(Punct::LBracket) => self.array_expr(),
-            TokenKind::Punct(Punct::HashBrace) => self.map_literal(),
-            TokenKind::Punct(Punct::LBrace) => self.block_expr(),
+            TokenKind::Punct(Punct::LBracket) => {
+                let start = self.tok.span.start;
+                self.advance()?;
+                self.list(Punct::RBracket, move |p, list| {
+                    p.give_expr(start, ExprKind::Array(list.items))
+                })
+            }
+            TokenKind::Punct(Punct::HashBrace) => {
+                let start = self.tok.span.start;
+                self.advance()?;
+                self.map_entries(start, Vec::new())
+            }
             TokenKind::Punct(Punct::Pipe | Punct::PipePipe) => self.closure(),
-            TokenKind::Keyword(Keyword::If) => self.if_expr(),
+            TokenKind::Keyword(Keyword::If) => self.if_arm(Vec::new()),
             TokenKind::Keyword(Keyword::Match) => self.match_expr(),
             TokenKind::Keyword(Keyword::Loop | Keyword::While | Keyword::For) => {
                 self.loop_expr(None)
@@ -2189,61 +2472,41 @@ impl Parser<'_> {
             TokenKind::Keyword(Keyword::Return | Keyword::Break | Keyword::Continue) => {
                 self.jump_expr()
             }
-            _ => self.atom(ctx),
-        }?;
-        self.leave();
-        Ok(e)
-    }
-
-    /// A literal, a name, `self`, `Self` or a template; or the error for a token that can't
-    /// start an expression.
-    fn atom(&mut self, ctx: Ctx) -> PResult<Expr> {
-        let start = self.tok.span.start;
-        let simple = |p: &mut Self, kind: ExprKind| -> PResult<Expr> {
-            p.advance()?;
-            Ok(Expr {
-                kind,
-                span: p.span_from(start),
-            })
-        };
-        Ok(match self.tok.kind {
-            TokenKind::Int(v) => simple(self, ExprKind::Int(v))?,
-            TokenKind::Float(v) => simple(self, ExprKind::Float(v))?,
-            TokenKind::Str(s) => simple(self, ExprKind::Str(s))?,
             TokenKind::Template(i) => {
                 let t = self.lx.take_template(i);
                 self.advance()?;
-                self.template(t.parts, t.span)?
+                self.template(Box::new(OpenTemplate {
+                    span: t.span,
+                    pieces: Vec::with_capacity(t.parts.len()),
+                    parts: t.parts.into_iter(),
+                    hole: None,
+                }))
             }
-            TokenKind::Keyword(Keyword::Nil) => simple(self, ExprKind::Nil)?,
-            TokenKind::Keyword(Keyword::True) => simple(self, ExprKind::True)?,
-            TokenKind::Keyword(Keyword::False) => simple(self, ExprKind::False)?,
-            TokenKind::Keyword(Keyword::SelfValue) => simple(self, ExprKind::SelfValue)?,
-            TokenKind::Keyword(Keyword::SelfType) => {
-                let e = simple(self, ExprKind::SelfType)?;
-                if self.is(Punct::LBrace) && ctx == Ctx::Normal {
-                    self.struct_lit(e)?
-                } else {
-                    e
-                }
+            // A block used as an expression.
+            _ => self.block(|_, block| Ok(Next::Give(block_expr(block)))),
+        }
+    }
+
+    /// A literal, a name, `self` or `Self`, or a struct literal, and the suffixes after it; or
+    /// the error for a token that can't start an expression.
+    fn atom(&mut self, ctx: Ctx) -> PResult<Next> {
+        let span = self.tok.span;
+        let kind = match self.tok.kind {
+            TokenKind::Int(v) => ExprKind::Int(v),
+            TokenKind::Float(v) => ExprKind::Float(v),
+            TokenKind::Str(s) => ExprKind::Str(s),
+            TokenKind::Keyword(Keyword::Nil) => ExprKind::Nil,
+            TokenKind::Keyword(Keyword::True) => ExprKind::True,
+            TokenKind::Keyword(Keyword::False) => ExprKind::False,
+            TokenKind::Keyword(Keyword::SelfValue) => ExprKind::SelfValue,
+            TokenKind::Keyword(Keyword::SelfType) => ExprKind::SelfType,
+            TokenKind::Ident(sym) if sym == self.sym_underscore => {
+                return Err(self.error(span, "`_` can only be used in patterns and parameters"));
             }
-            TokenKind::Ident(sym) => {
-                if sym == self.sym_underscore {
-                    return Err(self.error(
-                        self.tok.span,
-                        "`_` can only be used in patterns and parameters",
-                    ));
-                }
-                let e = simple(self, ExprKind::Name(sym))?;
-                if self.is(Punct::LBrace) && ctx == Ctx::Normal {
-                    self.struct_lit(e)?
-                } else {
-                    e
-                }
-            }
+            TokenKind::Ident(sym) => ExprKind::Name(sym),
             TokenKind::Keyword(Keyword::Let) => {
                 return Err(self.error(
-                    self.tok.span,
+                    span,
                     "`let` is a statement; it can't be used as an expression",
                 ));
             }
@@ -2254,80 +2517,40 @@ impl Parser<'_> {
                 // A missing expression, as in `let x = ;`: what's around it still parses.
                 let d = self.expected("an expression");
                 self.recovered(d);
-                Expr {
-                    kind: ExprKind::Error,
-                    span: Span::new(start, start),
-                }
+                let kind = ExprKind::Error;
+                let span = Span::new(span.start, span.start);
+                return Ok(Next::Suffixes(Expr { kind, span }, ctx));
             }
             _ => return Err(self.expected("an expression")),
-        })
+        };
+        self.advance()?;
+        let named = matches!(kind, ExprKind::Name(_) | ExprKind::SelfType);
+        let e = Expr { kind, span };
+        if named && self.is(Punct::LBrace) && ctx == Ctx::Normal {
+            return self.struct_lit(e);
+        }
+        self.suffixes(e, ctx)
     }
 
     /// `(e)`, or a tuple `(a, b)` / `(a,)`.
-    fn paren_expr(&mut self) -> PResult<Expr> {
+    fn paren_expr(&mut self) -> PResult<Next> {
         let start = self.tok.span.start;
         self.advance()?;
-        let mut items = Vec::new();
-        let mut trailing_comma = false;
-        while !self.is(Punct::RParen) {
-            items.push(self.expr()?);
-            trailing_comma = self.eat(Punct::Comma)?;
-            if !trailing_comma {
-                break;
-            }
-        }
-        self.expect(Punct::RParen)?;
-        let span = self.span_from(start);
-        match items.len() {
-            0 => Err(self.error(span, "`()` is not a value; use `nil`")),
-            1 if !trailing_comma => Ok(Expr {
-                kind: ExprKind::Paren(Box::new(items.pop().expect("one item"))),
-                span,
-            }),
-            _ => Ok(Expr {
-                kind: ExprKind::Tuple(items),
-                span,
-            }),
-        }
-    }
-
-    /// `[a, b, ...]`.
-    fn array_expr(&mut self) -> PResult<Expr> {
-        let start = self.tok.span.start;
-        self.advance()?;
-        let mut items = Vec::new();
-        while !self.is(Punct::RBracket) {
-            items.push(self.expr()?);
-            if !self.eat(Punct::Comma)? {
-                break;
-            }
-        }
-        self.expect(Punct::RBracket)?;
-        Ok(Expr {
-            kind: ExprKind::Array(items),
-            span: self.span_from(start),
-        })
-    }
-
-    /// A block used as an expression.
-    fn block_expr(&mut self) -> PResult<Expr> {
-        let block = self.block()?;
-        Ok(Expr {
-            span: block.span,
-            kind: ExprKind::Block(block),
+        self.list(Punct::RParen, move |p, mut list| {
+            let kind = match list.items.len() {
+                0 => return Err(p.error(p.span_from(start), "`()` is not a value; use `nil`")),
+                1 if !list.trailing_comma => {
+                    ExprKind::Paren(Box::new(list.items.pop().expect("one item")))
+                }
+                _ => ExprKind::Tuple(list.items),
+            };
+            p.give_expr(start, kind)
         })
     }
 
     /// `'label: loop`, `'label: while ...` or `'label: for ...`.
-    fn labeled_loop(&mut self) -> PResult<Expr> {
-        let TokenKind::Label(sym) = self.tok.kind else {
-            unreachable!("called at a label");
-        };
-        let label = Name {
-            sym,
-            span: self.tok.span,
-        };
-        self.advance()?;
+    fn labeled_loop(&mut self) -> PResult<Next> {
+        let label = self.loop_label()?;
         self.expect(Punct::Colon)?;
         if !matches!(
             self.tok.kind,
@@ -2335,40 +2558,38 @@ impl Parser<'_> {
         ) {
             return Err(self.expected("`loop`, `while` or `for` after a label"));
         }
-        self.loop_expr(Some(label))
+        self.loop_expr(label)
     }
 
     /// `return [value]`, `break ['label] [value]` or `continue ['label]`.
-    fn jump_expr(&mut self) -> PResult<Expr> {
+    fn jump_expr(&mut self) -> PResult<Next> {
         let start = self.tok.span.start;
         let kw = self.tok.kind;
         self.advance()?;
-        let kind = match kw {
+        match kw {
             TokenKind::Keyword(Keyword::Return) => {
-                let value = if self.starts_expr() {
-                    Some(Box::new(self.expr()?))
-                } else {
-                    None
-                };
-                ExprKind::Return(value)
+                self.opt_value(move |p, value| p.give_expr(start, ExprKind::Return(value)))
             }
             TokenKind::Keyword(Keyword::Break) => {
                 let label = self.loop_label()?;
-                let value = if self.starts_expr() {
-                    Some(Box::new(self.expr()?))
-                } else {
-                    None
-                };
-                ExprKind::Break { label, value }
+                self.opt_value(move |p, value| p.give_expr(start, ExprKind::Break { label, value }))
             }
-            _ => ExprKind::Continue {
-                label: self.loop_label()?,
-            },
-        };
-        Ok(Expr {
-            kind,
-            span: self.span_from(start),
-        })
+            _ => {
+                let label = self.loop_label()?;
+                self.give_expr(start, ExprKind::Continue { label })
+            }
+        }
+    }
+
+    /// The value of a `return` or `break`, if one follows.
+    fn opt_value(
+        &mut self,
+        then: impl FnOnce(&mut Self, Option<Box<Expr>>) -> PResult<Next> + 'static,
+    ) -> PResult<Next> {
+        if self.starts_expr() {
+            return self.expr(move |p, value| then(p, Some(Box::new(value))));
+        }
+        then(self, None)
     }
 
     fn loop_label(&mut self) -> PResult<Option<Name>> {
@@ -2403,155 +2624,156 @@ impl Parser<'_> {
         }
     }
 
-    fn template(&mut self, parts: Vec<TemplatePart>, span: Span) -> PResult<Expr> {
-        let mut pieces = Vec::with_capacity(parts.len());
-        for part in parts {
-            match part {
-                TemplatePart::Text(t) => pieces.push(TemplatePiece::Text(t)),
-                TemplatePart::Hole { expr, spec } => {
-                    let e = if expr.start == expr.end
-                        || self.lx.src()[expr.start as usize..expr.end as usize]
-                            .iter()
-                            .all(u8::is_ascii_whitespace)
-                    {
-                        Err(self.error(
-                            expr,
-                            "empty `{}` in template; write `{{}}` for literal braces",
-                        ))
-                    } else {
-                        // Parse the hole's source range as an expression, then resume after
-                        // the template, whether or not the hole parsed.
-                        let saved_tok = self.tok;
-                        let saved_ahead = self.ahead.take();
-                        let saved_prev = self.prev_end;
-                        let saved_depth = self.depth;
-                        let saved_lx = self.lx.enter(expr);
-                        let e = self.hole_expr();
-                        self.lx.restore(saved_lx);
-                        self.tok = saved_tok;
-                        self.ahead = saved_ahead;
-                        self.prev_end = saved_prev;
-                        self.depth = saved_depth;
-                        e
-                    };
-                    let e = match e {
-                        Ok(e) => e,
-                        Err(d) if self.recover => {
-                            self.recovered(d);
-                            Expr {
-                                kind: ExprKind::Error,
-                                span: expr,
-                            }
-                        }
-                        Err(d) => return Err(d),
-                    };
-                    pieces.push(TemplatePiece::Hole {
-                        expr: e,
-                        spec: spec.map(|s| FormatSpec {
-                            text: s.text,
-                            span: s.span,
-                        }),
-                    });
+    /// The pieces of a template up to its next hole, or its end.
+    fn template(&mut self, mut t: Box<OpenTemplate>) -> PResult<Next> {
+        while let Some(part) = t.parts.next() {
+            let (span, spec) = match part {
+                TemplatePart::Text(text) => {
+                    t.pieces.push(TemplatePiece::Text(text));
+                    continue;
                 }
-            }
-        }
-        Ok(Expr {
-            kind: ExprKind::Template(pieces),
-            span,
-        })
-    }
-
-    /// The expression in a template hole, with the lexer limited to the hole.
-    fn hole_expr(&mut self) -> PResult<Expr> {
-        self.advance()?;
-        let e = self.expr()?;
-        if self.tok.kind != TokenKind::Eof {
-            return Err(self.expected("`}` to end the template hole"));
-        }
-        Ok(e)
-    }
-
-    fn map_literal(&mut self) -> PResult<Expr> {
-        let start = self.tok.span.start;
-        self.advance()?; // #{
-        let mut entries = Vec::new();
-        while !self.is(Punct::RBrace) {
-            let kind = self.tok.kind;
-            let entry = match kind {
-                TokenKind::Ident(sym) if self.peek()? == TokenKind::Punct(Punct::Colon) => {
-                    let span = self.tok.span;
-                    self.advance()?;
-                    self.advance()?;
-                    MapEntry::Named(sym, span, self.expr()?)
-                }
-                TokenKind::Keyword(_) if self.peek()? == TokenKind::Punct(Punct::Colon) => {
-                    let name = self.member_name()?;
-                    self.advance()?;
-                    MapEntry::Named(name.sym, name.span, self.expr()?)
-                }
-                TokenKind::Str(sym) if self.peek()? == TokenKind::Punct(Punct::Colon) => {
-                    let span = self.tok.span;
-                    self.advance()?;
-                    self.advance()?;
-                    MapEntry::Named(sym, span, self.expr()?)
-                }
-                // A keyword key (`struct: 1`) cut off before its `:`: more input may follow.
-                TokenKind::Keyword(_)
-                    if self.peek()? == TokenKind::Eof && self.lx.at_source_end() =>
-                {
-                    let d = self.error(self.tok.span, "expected `:` after the key");
-                    return Err(d.at_eof());
-                }
-                _ => {
-                    let mut e = self.expr()?;
-                    if self.eat(Punct::Colon)? {
-                        match e.kind {
-                            ExprKind::Array(ref mut items)
-                                if items.len() == 1
-                                    && !matches!(items[0].kind, ExprKind::Spread(_)) =>
-                            {
-                                let key = items.pop().expect("one key");
-                                MapEntry::Keyed(key, self.expr()?)
-                            }
-                            _ => {
-                                return Err(self.error(
-                                    e.span,
-                                    "a computed key is written in brackets: `[key]: value`",
-                                ));
-                            }
-                        }
-                    } else if let Some(name) = match e.kind {
-                        ExprKind::Name(name) if self.tok.kind != TokenKind::Eof => Some(name),
-                        _ => None,
-                    } {
-                        // (At the end of input it may be a field name still being typed.)
-                        // Struct literals read `P { x }` as `x: x`; here it
-                        // would silently be `[1] = x`, so neither is chosen.
-                        let name = self.lx.strings().display(name).into_owned();
-                        return Err(self.error(
-                            e.span,
-                            format!(
-                                "a bare name in `#{{ }}` is ambiguous: write `{name}: {name}` for a field, `({name})` for an array entry, or use `[...]` for an array"
-                            ),
-                        ));
-                    } else {
-                        MapEntry::Positional(e)
-                    }
-                }
+                TemplatePart::Hole { expr, spec } => (expr, spec),
             };
-            entries.push(entry);
-            if !self.eat(Punct::Comma)? {
-                break;
+            // The hole's source range is parsed as an expression of its own; then parsing
+            // resumes after the template, whether or not the hole parsed.
+            t.hole = Some(OpenHole {
+                span,
+                spec: spec.map(|s| FormatSpec {
+                    text: s.text,
+                    span: s.span,
+                }),
+                tok: self.tok,
+                ahead: self.ahead.take(),
+                prev_end: self.prev_end,
+                lexer: self.lx.enter(span),
+            });
+            self.tasks.push(Task::Template(t));
+            self.advance()?;
+            let source = &self.lx.src()[span.start as usize..span.end as usize];
+            if source.iter().all(u8::is_ascii_whitespace) {
+                return Err(self.error(
+                    span,
+                    "empty `{}` in template; write `{{}}` for literal braces",
+                ));
             }
+            return Ok(Next::Expr(Ctx::Normal));
         }
-        self.expect(Punct::RBrace)?;
-        Ok(Expr {
-            kind: ExprKind::Map(entries),
-            span: self.span_from(start),
+        let kind = ExprKind::Template(t.pieces);
+        Ok(Next::Give(Expr { kind, span: t.span }))
+    }
+
+    /// Ends the hole of `t` being parsed, whose expression is `parsed`.
+    fn hole_end(&mut self, mut t: Box<OpenTemplate>, parsed: PResult<Expr>) -> PResult<Next> {
+        let parsed = match parsed {
+            Ok(_) if self.tok.kind != TokenKind::Eof => {
+                Err(self.expected("`}` to end the template hole"))
+            }
+            parsed => parsed,
+        };
+        let hole = t.hole.take().expect("a hole being parsed");
+        self.lx.restore(hole.lexer);
+        self.tok = hole.tok;
+        self.ahead = hole.ahead;
+        self.prev_end = hole.prev_end;
+        let expr = match parsed {
+            Ok(e) => e,
+            Err(d) if self.recover => {
+                self.recovered(d);
+                Expr {
+                    kind: ExprKind::Error,
+                    span: hole.span,
+                }
+            }
+            Err(d) => return Err(d),
+        };
+        let spec = hole.spec;
+        t.pieces.push(TemplatePiece::Hole { expr, spec });
+        self.template(t)
+    }
+
+    /// The next entry of a map literal, or its end.
+    fn map_entries(&mut self, start: u32, entries: Vec<MapEntry>) -> PResult<Next> {
+        if self.is(Punct::RBrace) {
+            return self.map_end(start, entries);
+        }
+        let kind = self.tok.kind;
+        let span = self.tok.span;
+        let key = match kind {
+            TokenKind::Ident(sym) | TokenKind::Str(sym)
+                if self.peek()? == TokenKind::Punct(Punct::Colon) =>
+            {
+                self.advance()?;
+                sym
+            }
+            TokenKind::Keyword(_) if self.peek()? == TokenKind::Punct(Punct::Colon) => {
+                self.member_name()?.sym
+            }
+            // A keyword key (`struct: 1`) cut off before its `:`: more input may follow.
+            TokenKind::Keyword(_) if self.peek()? == TokenKind::Eof && self.lx.at_source_end() => {
+                let d = self.error(span, "expected `:` after the key");
+                return Err(d.at_eof());
+            }
+            _ => return self.expr(move |p, e| p.map_entry(start, entries, e)),
+        };
+        self.advance()?; // :
+        self.expr(move |p, value| {
+            p.map_entry_end(start, entries, MapEntry::Named(key, span, value))
         })
     }
 
-    fn closure(&mut self) -> PResult<Expr> {
+    /// A map entry that starts with the expression `e`: `[key]: value`, or just a value.
+    fn map_entry(&mut self, start: u32, entries: Vec<MapEntry>, mut e: Expr) -> PResult<Next> {
+        if self.eat(Punct::Colon)? {
+            return match e.kind {
+                ExprKind::Array(ref mut items)
+                    if items.len() == 1 && !matches!(items[0].kind, ExprKind::Spread(_)) =>
+                {
+                    let key = items.pop().expect("one key");
+                    self.expr(move |p, value| {
+                        p.map_entry_end(start, entries, MapEntry::Keyed(key, value))
+                    })
+                }
+                _ => Err(self.error(
+                    e.span,
+                    "a computed key is written in brackets: `[key]: value`",
+                )),
+            };
+        }
+        // (At the end of input it may be a field name still being typed.)
+        if let (ExprKind::Name(name), false) = (&e.kind, self.tok.kind == TokenKind::Eof) {
+            // Struct literals read `P { x }` as `x: x`; here it would silently be `[1] = x`,
+            // so neither is chosen.
+            let name = self.lx.strings().display(*name).into_owned();
+            return Err(self.error(
+                e.span,
+                format!(
+                    "a bare name in `#{{ }}` is ambiguous: write `{name}: {name}` for a field, `({name})` for an array entry, or use `[...]` for an array"
+                ),
+            ));
+        }
+        self.map_entry_end(start, entries, MapEntry::Positional(e))
+    }
+
+    fn map_entry_end(
+        &mut self,
+        start: u32,
+        mut entries: Vec<MapEntry>,
+        entry: MapEntry,
+    ) -> PResult<Next> {
+        entries.push(entry);
+        if self.eat(Punct::Comma)? {
+            return self.map_entries(start, entries);
+        }
+        self.map_end(start, entries)
+    }
+
+    fn map_end(&mut self, start: u32, entries: Vec<MapEntry>) -> PResult<Next> {
+        self.expect(Punct::RBrace)?;
+        self.give_expr(start, ExprKind::Map(entries))
+    }
+
+    /// `|params| body` or `|params| -> T { ... }`.
+    fn closure(&mut self) -> PResult<Next> {
         let start = self.tok.span.start;
         let mut sig = if self.eat(Punct::PipePipe)? {
             FnSig::default()
@@ -2564,108 +2786,97 @@ impl Parser<'_> {
         if let Some(span) = sig.self_param {
             return Err(self.error(span, "closures cannot take `self`"));
         }
-        let body = if self.eat(Punct::Arrow)? {
-            sig.ret = Some(self.result_type(true)?);
-            let block = self.block()?;
-            Expr {
-                span: block.span,
-                kind: ExprKind::Block(block),
-            }
-        } else {
-            self.expr()?
-        };
+        if self.eat(Punct::Arrow)? {
+            sig.ret = Some(self.result_type()?);
+            return self.block(move |p, body| p.closure_end(start, sig, block_expr(body)));
+        }
+        self.expr(move |p, body| p.closure_end(start, sig, body))
+    }
+
+    fn closure_end(&mut self, start: u32, sig: FnSig, body: Expr) -> PResult<Next> {
         let span = self.span_from(start);
-        Ok(Expr {
-            kind: ExprKind::Closure(Box::new(Closure { sig, body, span })),
-            span,
+        self.give_expr(
+            start,
+            ExprKind::Closure(Box::new(Closure { sig, body, span })),
+        )
+    }
+
+    /// `if c { .. } [else ..]`, at `if`, after the `arms` before it in an `else if` chain.
+    fn if_arm(&mut self, mut arms: Vec<IfArm>) -> PResult<Next> {
+        let start = self.tok.span.start;
+        self.advance()?;
+        self.expr_ctx(Ctx::NoStruct, move |p, cond| {
+            p.block(move |p, then| {
+                arms.push(IfArm { start, cond, then });
+                if !p.eat_kw(Keyword::Else)? {
+                    return p.if_end(arms, None);
+                }
+                if p.is_kw(Keyword::If) {
+                    return p.if_arm(arms);
+                }
+                p.block(move |p, block| p.if_end(arms, Some(Box::new(block_expr(block)))))
+            })
         })
     }
 
-    /// `if c { .. } else if c { .. } else { .. }`. Each `else if` nests another `If` in the
-    /// `else`, so a long chain is parsed in a loop and the tree built from the last arm out.
-    fn if_expr(&mut self) -> PResult<Expr> {
-        let mut arms = Vec::new();
-        let mut else_ = None;
-        loop {
-            let start = self.tok.span.start;
-            self.advance()?; // if
-            let cond = self.expr_ctx(Ctx::NoStruct)?;
-            let then = self.block()?;
-            arms.push((start, cond, then));
-            if !self.eat_kw(Keyword::Else)? {
-                break;
-            }
-            if !self.is_kw(Keyword::If) {
-                let block = self.block()?;
-                else_ = Some(Box::new(Expr {
-                    span: block.span,
-                    kind: ExprKind::Block(block),
-                }));
-                break;
-            }
+    /// Each `else if` nests another `If` in the `else`, so the tree is built from the last arm
+    /// out.
+    fn if_end(&mut self, arms: Vec<IfArm>, mut else_: Option<Box<Expr>>) -> PResult<Next> {
+        for IfArm { start, cond, then } in arms.into_iter().rev() {
+            let kind = ExprKind::If {
+                cond: Box::new(cond),
+                then,
+                else_,
+            };
+            let span = self.span_from(start);
+            else_ = Some(Box::new(Expr { kind, span }));
         }
-        let mut e = None;
-        while let Some((start, cond, then)) = arms.pop() {
-            e = Some(Expr {
-                kind: ExprKind::If {
-                    cond: Box::new(cond),
-                    then,
-                    else_: e.map(Box::new).or(else_.take()),
-                },
-                span: self.span_from(start),
-            });
-        }
-        Ok(e.expect("an `if` arm"))
+        Ok(Next::Give(*else_.expect("an `if` arm")))
     }
 
-    fn match_expr(&mut self) -> PResult<Expr> {
+    fn match_expr(&mut self) -> PResult<Next> {
         let start = self.tok.span.start;
         self.advance()?; // match
-        let scrutinee = self.expr_ctx(Ctx::NoStruct)?;
-        let open = self.expect(Punct::LBrace)?.start;
-        let mut arms = Vec::new();
-        while !self.is(Punct::RBrace) {
-            if self.recover && self.match_ended() {
-                let d = self.unclosed(open);
-                self.recovered(d);
-                break;
-            }
-            let arm_start = self.tok.span.start;
-            let depth = self.depth;
-            let arm = match self.arm() {
-                Ok(arm) => arm,
-                Err(d) if self.recover => {
-                    self.depth = depth;
-                    self.report_in(d, arm_start);
-                    self.synchronize(arm_start, true, Sync::Arm);
-                    continue;
-                }
-                Err(d) => return Err(d),
-            };
-            let block_like = arm.body.kind.is_block_like();
-            arms.push(arm);
-            if !self.eat(Punct::Comma)? && !block_like {
-                if !self.recover || self.is(Punct::RBrace) {
-                    break;
-                }
-                // A missing `,`: on the same line, the arm goes on with something broken.
-                let d = self.expected("`,`");
-                self.recovered(d);
-                if !self.starts_line() {
-                    self.synchronize(arm_start, true, Sync::Arm);
-                }
-            }
+        self.expr_ctx(Ctx::NoStruct, move |p, scrutinee| {
+            let open = p.expect(Punct::LBrace)?.start;
+            p.tasks.push(Task::Match(Box::new(OpenMatch {
+                start,
+                scrutinee: Box::new(scrutinee),
+                open,
+                arms: Vec::new(),
+                arm_start: open,
+            })));
+            p.match_arms()
+        })
+    }
+
+    /// The next arm of the innermost `match`, or its end.
+    fn match_arms(&mut self) -> PResult<Next> {
+        if self.is(Punct::RBrace) {
+            return self.match_end();
         }
+        if self.recover && self.match_ended() {
+            let open = self.innermost_match().open;
+            let d = self.unclosed(open);
+            self.recovered(d);
+            return self.match_end();
+        }
+        self.innermost_match().arm_start = self.tok.span.start;
+        self.arm()
+    }
+
+    fn match_end(&mut self) -> PResult<Next> {
         if !self.recover || self.is(Punct::RBrace) {
             self.expect(Punct::RBrace)?;
         }
-        Ok(Expr {
-            kind: ExprKind::Match {
-                scrutinee: Box::new(scrutinee),
-                arms,
-            },
-            span: self.span_from(start),
-        })
+        let Some(Task::Match(m)) = self.tasks.pop() else {
+            unreachable!("in a `match`");
+        };
+        let kind = ExprKind::Match {
+            scrutinee: m.scrutinee,
+            arms: m.arms,
+        };
+        self.give_expr(m.start, kind)
     }
 
     /// When recovering, whether the token where a match arm should start shows that the
@@ -2682,80 +2893,114 @@ impl Parser<'_> {
     }
 
     /// `pat [if guard] => body`.
-    fn arm(&mut self) -> PResult<Arm> {
-        let arm_start = self.tok.span.start;
+    fn arm(&mut self) -> PResult<Next> {
         let pat = self.pattern()?;
-        let guard = if self.eat_kw(Keyword::If)? {
-            Some(self.expr()?)
-        } else {
-            None
-        };
+        if self.eat_kw(Keyword::If)? {
+            return self.expr(move |p, guard| p.arm_body(pat, Some(guard)));
+        }
+        self.arm_body(pat, None)
+    }
+
+    fn arm_body(&mut self, pat: Pat, guard: Option<Expr>) -> PResult<Next> {
         self.expect(Punct::FatArrow)?;
-        let body_start = self.tok.span.start;
-        let body = self.expr()?;
-        // `pat => target = value,` runs the assignment; the arm's value
-        // is nil, as `pat => { target = value; }` (Rust's unit).
-        let body = match self.assignment(body_start, body)? {
-            Ok(assign) => {
-                let span = assign.span;
-                Expr {
-                    kind: ExprKind::Block(Block {
-                        stmts: vec![assign],
-                        tail: None,
-                        span,
-                    }),
-                    span,
-                }
-            }
-            Err(body) => body,
-        };
-        Ok(Arm {
-            pat,
-            guard,
-            body,
-            span: self.span_from(arm_start),
+        let start = self.tok.span.start;
+        self.expr(move |p, body| {
+            p.assignment(start, body, move |p, body| {
+                let body = match body {
+                    // `pat => target = value,` runs the assignment; the arm's value is nil, as
+                    // `pat => { target = value; }` (Rust's unit).
+                    Ok(assign) => {
+                        let span = assign.span;
+                        block_expr(Block {
+                            stmts: vec![assign],
+                            tail: None,
+                            span,
+                        })
+                    }
+                    Err(body) => body,
+                };
+                p.arm_end(pat, guard, body)
+            })
         })
     }
 
-    fn loop_expr(&mut self, label: Option<Name>) -> PResult<Expr> {
+    fn arm_end(&mut self, pat: Pat, guard: Option<Expr>, body: Expr) -> PResult<Next> {
+        let block_like = body.kind.is_block_like();
+        let start = self.innermost_match().arm_start;
+        let span = self.span_from(start);
+        self.innermost_match().arms.push(Arm {
+            pat,
+            guard,
+            body,
+            span,
+        });
+        if !self.eat(Punct::Comma)? && !block_like {
+            if !self.recover || self.is(Punct::RBrace) {
+                return self.match_end();
+            }
+            // A missing `,`: on the same line, the arm goes on with something broken.
+            let d = self.expected("`,`");
+            self.recovered(d);
+            if !self.starts_line() {
+                self.synchronize(start, true, Sync::Arm);
+            }
+        }
+        self.match_arms()
+    }
+
+    /// After the error `d` in an arm of the innermost `match`: skips the rest of it.
+    #[cold]
+    fn broken_arm(&mut self, d: Diagnostic) -> PResult<Next> {
+        let start = self.innermost_match().arm_start;
+        self.report_in(d, start);
+        self.synchronize(start, true, Sync::Arm);
+        self.match_arms()
+    }
+
+    fn loop_expr(&mut self, label: Option<Name>) -> PResult<Next> {
         let start = label.map_or(self.tok.span.start, |l| l.span.start);
-        let kind = match self.tok.kind {
+        let kw = self.tok.kind;
+        self.advance()?;
+        match kw {
             TokenKind::Keyword(Keyword::Loop) => {
-                self.advance()?;
-                ExprKind::Loop {
-                    label,
-                    body: self.block()?,
-                }
+                self.block(move |p, body| p.give_expr(start, ExprKind::Loop { label, body }))
             }
-            TokenKind::Keyword(Keyword::While) => {
-                self.advance()?;
-                let cond = self.expr_ctx(Ctx::NoStruct)?;
-                ExprKind::While {
-                    label,
-                    cond: Box::new(cond),
-                    body: self.block()?,
-                }
-            }
+            TokenKind::Keyword(Keyword::While) => self.expr_ctx(Ctx::NoStruct, move |p, cond| {
+                let cond = Box::new(cond);
+                p.block(move |p, body| p.give_expr(start, ExprKind::While { label, cond, body }))
+            }),
             _ => {
-                self.advance()?; // for
-                let pat = self.pattern()?;
+                let pat = Box::new(self.pattern()?);
                 if !self.eat_kw(Keyword::In)? {
                     return Err(self.expected("`in`"));
                 }
-                let iter = self.expr_ctx(Ctx::NoStruct)?;
-                ExprKind::For {
-                    label,
-                    pat: Box::new(pat),
-                    iter: Box::new(iter),
-                    body: self.block()?,
-                }
+                self.expr_ctx(Ctx::NoStruct, move |p, iter| {
+                    let iter = Box::new(iter);
+                    p.block(move |p, body| {
+                        let kind = ExprKind::For {
+                            label,
+                            pat,
+                            iter,
+                            body,
+                        };
+                        p.give_expr(start, kind)
+                    })
+                })
             }
-        };
-        Ok(Expr {
-            kind,
-            span: self.span_from(start),
-        })
+        }
     }
+}
+
+fn expr_stmt(e: Expr) -> Stmt {
+    let span = e.span;
+    let kind = StmtKind::Expr(e);
+    Stmt { kind, span }
+}
+
+fn block_expr(block: Block) -> Expr {
+    let span = block.span;
+    let kind = ExprKind::Block(block);
+    Expr { kind, span }
 }
 
 // Only ever a return value, moved once; boxing the statement would cost an allocation each.
@@ -2764,4 +3009,136 @@ enum StmtOrTail {
     Stmt(Stmt),
     /// An expression not followed by `;`: the block's value if the block ends here.
     Tail(Expr),
+}
+
+/// What comes before an item's keyword.
+struct ItemHead {
+    start: u32,
+    docs: Vec<Span>,
+    is_pub: bool,
+}
+
+/// `if cond { ... }`, without its `else`.
+struct IfArm {
+    start: u32,
+    cond: Expr,
+    then: Block,
+}
+
+/// Where a type appears.
+#[derive(Clone, Copy)]
+struct TypeCtx {
+    /// Whether a top-level `A | B` is allowed (not between a closure's `|...|`, nor after
+    /// `as`, where `|` is an operator).
+    unions: bool,
+    /// Whether it is a function's result, where a tuple may end with `...T`.
+    result: bool,
+}
+
+impl TypeCtx {
+    const ANY: TypeCtx = TypeCtx {
+        unions: true,
+        result: false,
+    };
+}
+
+/// A type being parsed: `member | member | ...`.
+struct TypeLevel {
+    start: u32,
+    ctx: TypeCtx,
+    /// The members so far, once there was a `|`.
+    members: Option<Vec<Type>>,
+}
+
+impl TypeLevel {
+    fn new(start: u32, ctx: TypeCtx) -> TypeLevel {
+        TypeLevel {
+            start,
+            ctx,
+            members: None,
+        }
+    }
+}
+
+enum TypeStep {
+    Done(Type),
+    /// A type in this context comes first, and then the rest of the `OpenType`.
+    Open(OpenType, TypeCtx),
+}
+
+/// A type that waits for a part of it.
+enum OpenType {
+    /// `(items, T`
+    Items(TypeItems),
+    /// `[T`
+    Array { start: u32 },
+    /// `#{[K`
+    MapKey { start: u32 },
+    /// `#{[K]: V`
+    MapValue { start: u32, key: Type },
+    /// `#{ fields, name: T`
+    Record {
+        start: u32,
+        fields: Vec<RecordField>,
+        name: Name,
+    },
+    /// `path<args, T`
+    PathArgs {
+        start: u32,
+        segments: Vec<Name>,
+        args: Vec<Type>,
+    },
+    /// `fn(params, T`
+    FnParam(OpenFnType),
+    /// `fn(params, ...T`
+    FnRest(OpenFnType),
+    /// `fn(params) -> R`, or `-> ...R` with the start of the `...`
+    FnResult(OpenFnType, Option<u32>),
+}
+
+/// Types in parentheses: a tuple, or one grouped type.
+struct TypeItems {
+    start: u32,
+    /// The items (empty without type trees) and how many there were.
+    items: Vec<Type>,
+    count: usize,
+    trailing_comma: bool,
+    /// Whether the last item may be `...T`.
+    result: bool,
+    /// The `...` before the item being parsed.
+    dots: Option<u32>,
+}
+
+struct OpenFnType {
+    start: u32,
+    /// Whether the result may be a union.
+    unions: bool,
+    params: Vec<Type>,
+    rest: Option<Type>,
+}
+
+/// A pattern being parsed: `alt | alt | ...`.
+struct PatLevel {
+    start: u32,
+    alts: Vec<Pat>,
+}
+
+enum PatStep {
+    Done(Pat),
+    /// A pattern comes first, and then the rest of the `OpenPat`.
+    Open(OpenPat),
+}
+
+/// A pattern that waits for a part of it.
+enum OpenPat {
+    /// `(items, pat`
+    Items { start: u32, items: Vec<Pat> },
+    /// `path { fields, name: pat`
+    Field(OpenStructPat, Name),
+}
+
+struct OpenStructPat {
+    start: u32,
+    path: Expr,
+    fields: Vec<FieldPat>,
 }
