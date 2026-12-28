@@ -21,7 +21,9 @@ mod template;
 mod walk;
 
 use orbit_hir as hir;
-use orbit_hir::{BlockId, ExprId, FuncId, FunctionName, LabelId, LocalId, LocalKind, Span, StrId};
+use orbit_hir::{
+    BlockId, ExprId, FuncId, FunctionName, LabelId, LocalId, LocalKind, ScopedNames, Span, StrId,
+};
 
 use crate::ast::{self, Ast};
 use crate::code::{self, Code};
@@ -83,6 +85,7 @@ fn lower_module<'a, M: Mode<'a>>(
             functions: Vec::new(),
         },
         funcs: Vec::new(),
+        names: ScopedNames::default(),
         types: Vec::new(),
         impls: Vec::new(),
         syms,
@@ -207,12 +210,42 @@ struct PendingItem<S> {
 /// A block's names. `S` is the observer's handle for a name ([`Observer::Sym`]), kept beside
 /// each binding and handed back with every reference to it; the compiler's is `()`.
 struct Scope<S> {
+    /// Where its names start in [`Lowerer::names`].
+    names: usize,
     entries: Vec<(StrId, Binding, S)>,
     pending: Vec<PendingItem<S>>,
     /// Locals declared at the top of the block for items used before their definition.
     predeclared: Vec<LocalId>,
     /// `type` aliases declared in the block (only `as` and the observer need them).
     aliases: Vec<Alias<S>>,
+}
+
+/// Where a name in scope is recorded.
+#[derive(Clone, Copy)]
+struct NameRef {
+    /// The function's index in [`Lowerer::funcs`].
+    depth: usize,
+    /// The scope's index in the function's.
+    scope: usize,
+    /// The index in the scope's entries, or `None` for an item it may still have pending.
+    entry: Option<usize>,
+}
+
+/// Where the innermost binding of `sym` is, or an item later in an enclosing block, which is at
+/// the index given with it of its scope's pending ones.
+fn find<S>(
+    funcs: &[FnCtx<S>],
+    names: &ScopedNames<NameRef>,
+    sym: StrId,
+) -> Option<(NameRef, usize)> {
+    names.of(sym).find_map(|&at| {
+        let scope = &funcs[at.depth].scopes[at.scope];
+        let i = match at.entry {
+            Some(i) => i,
+            None => scope.pending.iter().position(|p| p.sym == sym)?,
+        };
+        Some((at, i))
+    })
 }
 
 /// A `type` alias of a block.
@@ -226,8 +259,9 @@ struct Alias<S> {
 }
 
 impl<S> Scope<S> {
-    fn new() -> Scope<S> {
+    fn new(names: usize) -> Scope<S> {
         Scope {
+            names,
             entries: Vec::new(),
             pending: Vec::new(),
             predeclared: Vec::new(),
@@ -300,6 +334,8 @@ struct Lowerer<'a, M: Mode<'a>> {
     chunk: hir::Chunk,
     /// Functions being lowered, innermost last.
     funcs: Vec<FnCtx<Sym<'a, M>>>,
+    /// Where to find each name in the scopes of `funcs`.
+    names: ScopedNames<NameRef>,
     types: Vec<TypeInfo>,
     impls: Vec<ImplCtx<Sym<'a, M>>>,
     syms: Syms,
@@ -368,10 +404,11 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
     fn begin_function(&mut self, name: FunctionName, span: Span) -> FuncId {
         let parent = self.funcs.last().map(|c| c.id);
         let (id, f) = self.chunk.begin_function(name, span, parent);
+        let scope = Scope::new(self.names.mark());
         self.funcs.push(FnCtx {
             id,
             f,
-            scopes: vec![Scope::new()],
+            scopes: vec![scope],
             loops: Vec::new(),
             rest: None,
             scope_action: false,
@@ -381,6 +418,10 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
 
     fn end_function(&mut self, id: FuncId) {
         let ctx = self.funcs.pop().expect("function being lowered");
+        // A body in a scope of its own has closed it.
+        if let Some(scope) = ctx.scopes.first() {
+            self.names.truncate(scope.names);
+        }
         debug_assert_eq!(ctx.id, id);
         self.chunk.finish_function(id, ctx.f);
     }
@@ -569,7 +610,8 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
 
     /// Opens a scope over `extent` of the source.
     fn open_scope(&mut self, extent: Span) {
-        self.cur().scopes.push(Scope::new());
+        let scope = Scope::new(self.names.mark());
+        self.cur().scopes.push(scope);
         self.observer.scope_opened(extent);
     }
 
@@ -578,6 +620,7 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
     fn close_scope(&mut self, span: Span) {
         self.observer.scope_closed();
         let scope = self.cur().scopes.pop().expect("scope");
+        self.names.truncate(scope.names);
         if !scope.predeclared.is_empty() {
             let id = self.f().add_stmt(
                 hir::StmtKind::Let {
@@ -592,12 +635,21 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
 
     /// Binds a name in the innermost scope. `id` is the observer's handle for what it names.
     fn bind(&mut self, sym: StrId, binding: Binding, id: Sym<'a, M>) {
-        self.cur()
-            .scopes
-            .last_mut()
-            .expect("scope")
-            .entries
-            .push((sym, binding, id));
+        let at = self.name_ref();
+        let entries = &mut self.cur().scopes[at.scope].entries;
+        let entry = Some(entries.len());
+        entries.push((sym, binding, id));
+        self.names.add(sym, NameRef { entry, ..at });
+    }
+
+    /// A name of the innermost scope.
+    fn name_ref(&self) -> NameRef {
+        let depth = self.funcs.len() - 1;
+        NameRef {
+            depth,
+            scope: self.funcs[depth].scopes.len() - 1,
+            entry: None,
+        }
     }
 
     fn bind_local(&mut self, sym: StrId, local: LocalId, mutable: bool, id: Sym<'a, M>) {
@@ -621,6 +673,7 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
         if let Some(ty) = ty {
             let names = Names {
                 funcs: &self.funcs,
+                names: &self.names,
                 generics: &self.generics,
                 impls: &self.impls,
             };
@@ -633,6 +686,7 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
     fn observed_value(&mut self, sym: StrId) -> Sym<'a, M> {
         let names = Names {
             funcs: &self.funcs,
+            names: &self.names,
             generics: &self.generics,
             impls: &self.impls,
         };
@@ -715,17 +769,18 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
                 _ => continue,
             };
             let id = self.observer.item_declared(item, module_level);
-            self.cur()
-                .scopes
-                .last_mut()
-                .expect("scope")
-                .pending
-                .push(PendingItem {
-                    sym,
-                    tag,
-                    local: None,
-                    id,
-                });
+            let at = self.name_ref();
+            let scope = &mut self.cur().scopes[at.scope];
+            scope.pending.push(PendingItem {
+                sym,
+                tag,
+                local: None,
+                id,
+            });
+            // What the scope has bound already (a parameter) hides the item.
+            if !scope.entries.iter().any(|e| e.0 == sym) {
+                self.names.add(sym, at);
+            }
         }
         if M::Observer::ACTIVE {
             // An `impl` block's members belong to its type from the start of the block too.
@@ -757,17 +812,14 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
     /// Whether `sym` names a struct or enum of this module where it is used: the question
     /// [`Lowerer::resolve`] answers, asked without reporting anything.
     fn names_type(&self, sym: StrId) -> bool {
-        for f in self.funcs.iter().rev() {
-            for scope in f.scopes.iter().rev() {
-                if let Some((_, binding, _)) = scope.entries.iter().rev().find(|e| e.0 == sym) {
-                    return matches!(binding.item, Some(ItemTag::Type(_)));
-                }
-                if let Some(p) = scope.pending.iter().find(|p| p.sym == sym) {
-                    return matches!(p.tag, ItemTag::Type(_));
-                }
+        let tag = find(&self.funcs, &self.names, sym).and_then(|(at, i)| {
+            let scope = &self.funcs[at.depth].scopes[at.scope];
+            match at.entry {
+                Some(_) => scope.entries[i].1.item,
+                None => Some(scope.pending[i].tag),
             }
-        }
-        false
+        });
+        matches!(tag, Some(ItemTag::Type(_)))
     }
 
     /// Resolves a name where it is only asked about (what kind of thing a path starts with,
@@ -787,68 +839,24 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
     /// Resolves a name: the innermost binding wins, then an item later in an enclosing block,
     /// then the prelude.
     fn lookup(&mut self, name: ast::Name) -> LResult<(Resolved, Sym<'a, M>)> {
-        let top = self.funcs.len() - 1;
-        for depth in (0..=top).rev() {
-            for si in (0..self.funcs[depth].scopes.len()).rev() {
-                let scope = &self.funcs[depth].scopes[si];
-                if let Some(&(_, binding, id)) =
-                    scope.entries.iter().rev().find(|e| e.0 == name.sym)
-                {
-                    let resolved = match binding.target {
-                        Target::Local(local) => Resolved::Local {
-                            depth,
-                            local,
-                            binding,
-                        },
-                        Target::Global => Resolved::Global {
-                            name: name.sym,
-                            binding: Some(binding),
-                        },
-                    };
-                    return Ok((resolved, id));
-                }
-                if let Some(pi) = scope.pending.iter().position(|p| p.sym == name.sym) {
-                    if depth == top {
-                        self.report(
-                            name.span,
-                            code::USED_BEFORE_DEFINITION,
-                            format!(
-                                "`{}` is used before its definition; move the definition up \
-                                 (functions may refer to items defined after them)",
-                                self.text(name.sym)
-                            ),
-                        )?;
-                        // Goes on as a function before the definition does: with the item's
-                        // local, declared early.
-                    }
-                    let scope = &self.funcs[depth].scopes[si];
-                    let (tag, id) = (scope.pending[pi].tag, scope.pending[pi].id);
-                    let local = match scope.pending[pi].local {
-                        Some(l) => l,
-                        None => {
-                            let f = &mut self.funcs[depth];
-                            let l = f.f.add_local(hir::Local::new(
-                                Some(name.sym),
-                                name.span,
-                                LocalKind::Normal,
-                            ));
-                            f.scopes[si].pending[pi].local = Some(l);
-                            f.scopes[si].predeclared.push(l);
-                            l
-                        }
-                    };
-                    let resolved = Resolved::Local {
-                        depth,
-                        local,
-                        binding: Binding {
-                            target: Target::Local(local),
-                            mutable: false,
-                            item: Some(tag),
-                        },
-                    };
-                    return Ok((resolved, id));
-                }
+        if let Some((at, i)) = find(&self.funcs, &self.names, name.sym) {
+            let NameRef { depth, scope, .. } = at;
+            if at.entry.is_none() {
+                return self.pending_item(name, at, i);
             }
+            let (_, binding, id) = self.funcs[depth].scopes[scope].entries[i];
+            let resolved = match binding.target {
+                Target::Local(local) => Resolved::Local {
+                    depth,
+                    local,
+                    binding,
+                },
+                Target::Global => Resolved::Global {
+                    name: name.sym,
+                    binding: Some(binding),
+                },
+            };
+            return Ok((resolved, id));
         }
         let text = self.chunk.strings.get(name.sym);
         if PRELUDE.contains(&text) {
@@ -878,6 +886,51 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
             binding: Some(Binding::UNRESOLVED),
         };
         Ok((resolved, M::Observer::NOTHING))
+    }
+
+    /// `name` used before its definition, which is pending item `i` of the scope at `at`.
+    fn pending_item(
+        &mut self,
+        name: ast::Name,
+        at: NameRef,
+        i: usize,
+    ) -> LResult<(Resolved, Sym<'a, M>)> {
+        let depth = at.depth;
+        if depth == self.funcs.len() - 1 {
+            self.report(
+                name.span,
+                code::USED_BEFORE_DEFINITION,
+                format!(
+                    "`{}` is used before its definition; move the definition up \
+                     (functions may refer to items defined after them)",
+                    self.text(name.sym)
+                ),
+            )?;
+            // Goes on as a function before the definition does: with the item's local, declared
+            // early.
+        }
+        let FnCtx { f, scopes, .. } = &mut self.funcs[depth];
+        let scope = &mut scopes[at.scope];
+        let item = &mut scope.pending[i];
+        let local = *item.local.get_or_insert_with(|| {
+            let l = f.add_local(hir::Local::new(
+                Some(name.sym),
+                name.span,
+                LocalKind::Normal,
+            ));
+            scope.predeclared.push(l);
+            l
+        });
+        let resolved = Resolved::Local {
+            depth,
+            local,
+            binding: Binding {
+                target: Target::Local(local),
+                mutable: false,
+                item: Some(item.tag),
+            },
+        };
+        Ok((resolved, item.id))
     }
 
     fn resolved_expr(&mut self, r: Resolved, span: Span) -> ExprId {
@@ -1601,6 +1654,7 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
 /// Lowering's scopes as an observer reads them for a type annotation.
 struct Names<'s, S> {
     funcs: &'s [FnCtx<S>],
+    names: &'s ScopedNames<NameRef>,
     generics: &'s [(StrId, S)],
     impls: &'s [ImplCtx<S>],
 }
@@ -1609,17 +1663,12 @@ impl<S: Copy> Names<'_, S> {
     /// What `name` is bound to as a value: the innermost binding, or an item later in an
     /// enclosing block.
     fn value(&self, name: StrId) -> Option<S> {
-        for f in self.funcs.iter().rev() {
-            for scope in f.scopes.iter().rev() {
-                if let Some(&(_, _, id)) = scope.entries.iter().rev().find(|e| e.0 == name) {
-                    return Some(id);
-                }
-                if let Some(p) = scope.pending.iter().find(|p| p.sym == name) {
-                    return Some(p.id);
-                }
-            }
-        }
-        None
+        let (at, i) = find(self.funcs, self.names, name)?;
+        let scope = &self.funcs[at.depth].scopes[at.scope];
+        Some(match at.entry {
+            Some(_) => scope.entries[i].2,
+            None => scope.pending[i].id,
+        })
     }
 }
 

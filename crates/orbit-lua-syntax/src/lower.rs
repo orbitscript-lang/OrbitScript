@@ -9,7 +9,9 @@
 //! `_ENV`.
 
 use orbit_hir as hir;
-use orbit_hir::{BlockId, ExprId, FuncId, FunctionName, LabelId, LocalId, LocalKind, Span, StrId};
+use orbit_hir::{
+    BlockId, ExprId, FuncId, FunctionName, LabelId, LocalId, LocalKind, ScopedNames, Span, StrId,
+};
 use orbit_lua_version::LUA;
 
 use crate::ast::{self, Ast, AttribKind, ExprKind, Field, StmtKind};
@@ -38,6 +40,8 @@ pub fn lower(ast: Ast, src: &[u8]) -> Result<hir::Chunk, Diagnostic> {
             functions: Vec::new(),
         },
         funcs: Vec::new(),
+        names: ScopedNames::default(),
+        scopes: Vec::new(),
         src,
         sym_self: StrId(0),
         sym_env: StrId(0),
@@ -61,8 +65,6 @@ struct FnCtx {
     f: hir::Function,
     /// The enclosing functions' variables this one uses, as lua5.5 counts its upvalues.
     upvalues: hir::SeededSet<Upvalue>,
-    /// Innermost last. Each scope lists the declarations made in it, in order.
-    scopes: Vec<Vec<Entry>>,
     /// `goto` bookkeeping for each block being lowered, innermost last.
     blocks: Vec<LabelBlock>,
 }
@@ -113,25 +115,34 @@ enum Upvalue {
     Local(FuncId, LocalId),
 }
 
-/// One declaration in a scope.
+/// What a name is declared as.
 #[derive(Clone, Copy)]
-enum Entry {
-    Local(StrId, LocalId),
+enum Decl {
+    /// A local of the function at this index of [`Lowerer::funcs`].
+    Local { func: usize, local: LocalId },
     /// `global x`, read-only with `<const>`.
-    Global {
-        name: StrId,
-        constant: bool,
-    },
-    /// `global *`: every name not declared otherwise is a global.
-    GlobalAll {
-        constant: bool,
-    },
+    Global { constant: bool },
+}
+
+#[derive(Clone, Copy, Default)]
+struct Scope {
+    /// Where its declarations start in [`Lowerer::names`].
+    names: usize,
+    /// Whether a `global x` is in scope, here or further out.
+    has_globals: bool,
+    /// The innermost `global *` in scope, which makes every name not declared otherwise a
+    /// global, and whether it is read-only.
+    all_globals: Option<bool>,
 }
 
 struct Lowerer<'a> {
     chunk: hir::Chunk,
     /// Functions being lowered, innermost last.
     funcs: Vec<FnCtx>,
+    /// The declarations in scope.
+    names: ScopedNames<Decl>,
+    /// Innermost last. Scopes span function boundaries.
+    scopes: Vec<Scope>,
     src: &'a [u8],
     sym_self: StrId,
     sym_env: StrId,
@@ -185,10 +196,11 @@ enum FuncUse<'a> {
 type LResult<T> = Result<T, Diagnostic>;
 
 /// Where a name refers to.
+#[derive(Clone, Copy)]
 enum Resolved {
-    Local(LocalId),
-    Outer {
-        func: FuncId,
+    /// A local of the function at this index of [`Lowerer::funcs`].
+    Local {
+        func: usize,
         local: LocalId,
     },
     Global {
@@ -203,7 +215,7 @@ enum Env {
     /// The chunk's own environment.
     Chunk,
     /// A local (or enclosing function's local) named `_ENV`.
-    Local(hir::ExprKind),
+    Local { func: usize, local: LocalId },
     /// `global _ENV` is in scope.
     Declared,
 }
@@ -227,14 +239,15 @@ impl<'a> Lowerer<'a> {
             id,
             f,
             upvalues: hir::SeededSet::with_hasher(self.chunk.strings.seed()),
-            scopes: vec![Vec::new()],
             blocks: Vec::new(),
         });
+        self.open_scope();
         id
     }
 
     fn end_function(&mut self, id: FuncId) {
         let body = self.take_block();
+        self.close_scope();
         let mut ctx = self.funcs.pop().expect("function being lowered");
         debug_assert_eq!(ctx.id, id);
         ctx.f.body = body;
@@ -260,11 +273,20 @@ impl<'a> Lowerer<'a> {
     }
 
     fn open_scope(&mut self) {
-        self.cur().scopes.push(Vec::new());
+        let outer = self.scopes.last().copied().unwrap_or_default();
+        self.scopes.push(Scope {
+            names: self.names.mark(),
+            ..outer
+        });
     }
 
     fn close_scope(&mut self) {
-        self.cur().scopes.pop();
+        let scope = self.scopes.pop().expect("scope");
+        self.names.truncate(scope.names);
+    }
+
+    fn scope(&mut self) -> &mut Scope {
+        self.scopes.last_mut().expect("scope")
     }
 
     fn new_local(&mut self, name: Option<StrId>, span: Span, kind: LocalKind) -> LocalId {
@@ -273,72 +295,56 @@ impl<'a> Lowerer<'a> {
 
     /// Brings a local into scope under `name`.
     fn bind(&mut self, name: StrId, local: LocalId) {
-        self.cur()
-            .scopes
-            .last_mut()
-            .expect("scope")
-            .push(Entry::Local(name, local));
+        let func = self.funcs.len() - 1;
+        self.names.add(name, Decl::Local { func, local });
     }
 
-    fn declare(&mut self, entry: Entry) {
-        self.cur().scopes.last_mut().expect("scope").push(entry);
+    /// Brings a `global` declaration into scope.
+    fn declare_global(&mut self, name: StrId, constant: bool) {
+        self.names.add(name, Decl::Global { constant });
+        self.scope().has_globals = true;
     }
 
     /// Resolves a name: the innermost local or `global` declaration of it wins; otherwise the
     /// innermost `global *` makes it a global; otherwise it is undeclared if any `global`
-    /// declaration is in scope, and a global if none is. Scopes span function boundaries.
-    fn resolve(&self, sym: StrId) -> Resolved {
-        let mut fallback = None;
-        let mut declared = false;
-        for (depth, ctx) in self.funcs.iter().enumerate().rev() {
-            let entries = ctx.scopes.iter().rev().flat_map(|scope| scope.iter().rev());
-            for entry in entries {
-                match *entry {
-                    Entry::Local(s, local) if s == sym => {
-                        return if depth == self.funcs.len() - 1 {
-                            Resolved::Local(local)
-                        } else {
-                            Resolved::Outer {
-                                func: ctx.id,
-                                local,
-                            }
-                        };
-                    }
-                    Entry::Global { name, constant } if name == sym => {
-                        return Resolved::Global { constant };
-                    }
-                    Entry::Global { .. } => declared = true,
-                    // `global *` never covers `_ENV`.
-                    Entry::GlobalAll { constant } if fallback.is_none() && sym != self.sym_env => {
-                        fallback = Some(constant)
-                    }
-                    _ => {}
-                }
-            }
+    /// declaration is in scope, and a global if none is.
+    fn resolve(&mut self, sym: StrId) -> Resolved {
+        match self.names.of(sym).next() {
+            Some(&Decl::Local { func, local }) => return Resolved::Local { func, local },
+            Some(&Decl::Global { constant }) => return Resolved::Global { constant },
+            // `global *` never covers `_ENV`.
+            None if sym == self.sym_env => return Resolved::Global { constant: false },
+            None => {}
         }
-        match fallback {
-            Some(constant) => Resolved::Global { constant },
-            None if declared && sym != self.sym_env => Resolved::Undeclared,
-            None => Resolved::Global { constant: false },
+        match *self.scope() {
+            Scope {
+                all_globals: Some(constant),
+                ..
+            } => Resolved::Global { constant },
+            Scope {
+                has_globals: true, ..
+            } => Resolved::Undeclared,
+            _ => Resolved::Global { constant: false },
         }
     }
 
     /// The `_ENV` visible here: a local named `_ENV`, an explicit `global _ENV`, or the
     /// chunk's environment.
     fn env(&self) -> Env {
-        match self.resolve(self.sym_env) {
-            Resolved::Local(l) => Env::Local(hir::ExprKind::Local(l)),
-            Resolved::Outer { func, local } => Env::Local(hir::ExprKind::Outer { func, local }),
-            Resolved::Global { .. } | Resolved::Undeclared => {
-                let explicit = self.funcs.iter().any(|ctx| {
-                    ctx.scopes
-                        .iter()
-                        .flatten()
-                        .any(|e| matches!(*e, Entry::Global { name, .. } if name == self.sym_env))
-                });
-                if explicit { Env::Declared } else { Env::Chunk }
-            }
+        match self.names.of(self.sym_env).next() {
+            Some(&Decl::Local { func, local }) => Env::Local { func, local },
+            Some(Decl::Global { .. }) => Env::Declared,
+            None => Env::Chunk,
         }
+    }
+
+    /// A local of the function at index `func` of [`Self::funcs`], read in the current one.
+    fn local_expr(&self, func: usize, local: LocalId) -> hir::ExprKind {
+        if func == self.funcs.len() - 1 {
+            return hir::ExprKind::Local(local);
+        }
+        let func = self.funcs[func].id;
+        hir::ExprKind::Outer { func, local }
     }
 
     fn undeclared(&self, name: ast::Name) -> Diagnostic {
@@ -366,8 +372,8 @@ impl<'a> Lowerer<'a> {
     fn global_place(&mut self, name: ast::Name) -> LResult<hir::Place> {
         match self.env() {
             Env::Chunk => Ok(hir::Place::Global(name.sym)),
-            Env::Local(env) => {
-                let obj = self.add_expr(env, name.span);
+            Env::Local { func, local } => {
+                let obj = self.add_expr(self.local_expr(func, local), name.span);
                 let key = self.add_expr(hir::ExprKind::Str(name.sym), name.span);
                 Ok(hir::Place::Index { obj, key })
             }
@@ -375,31 +381,32 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// Records the upvalues a use of `name` gives the current function and the ones between it
-    /// and the variable's function, failing as lua5.5 does past [`MAX_UPVALUES`].
-    fn count_upvalues(&mut self, name: ast::Name) -> LResult<()> {
-        let (upvalue, owner) = match self.resolve(name.sym) {
-            Resolved::Outer { func, local } => (Upvalue::Local(func, local), func),
+    /// Records the upvalue a use of `name`, which refers to `to`, gives the current function and
+    /// the ones between it and the variable's function, failing as lua5.5 does past
+    /// [`MAX_UPVALUES`].
+    fn count_upvalues(&mut self, name: ast::Name, to: Resolved) -> LResult<()> {
+        let owner = match to {
+            Resolved::Local { func, local } => Some((func, local)),
             Resolved::Global { .. } if name.sym != self.sym_env => match self.env() {
-                Env::Chunk => (Upvalue::Env, self.funcs[0].id),
-                Env::Local(hir::ExprKind::Outer { func, local }) => {
-                    (Upvalue::Local(func, local), func)
-                }
-                _ => return Ok(()),
+                Env::Chunk => None,
+                Env::Local { func, local } => Some((func, local)),
+                Env::Declared => return Ok(()),
             },
-            Resolved::Global { .. } => (Upvalue::Env, self.funcs[0].id),
-            _ => return Ok(()),
+            Resolved::Global { .. } => None,
+            Resolved::Undeclared => return Ok(()),
         };
-        let from = self
-            .funcs
-            .iter()
-            .position(|c| c.id == owner)
-            .expect("enclosing function")
-            + 1;
+        let (upvalue, owner) = match owner {
+            Some((func, local)) => (Upvalue::Local(self.funcs[func].id, local), func),
+            None => (Upvalue::Env, 0),
+        };
+        // A function that has the upvalue already got it from the ones around it.
+        let inside = &self.funcs[owner + 1..];
+        let known = inside.iter().rposition(|f| f.upvalues.contains(&upvalue));
+        let first = owner + 1 + known.map_or(0, |i| i + 1);
         // Outermost first: that is the function lua5.5 reports.
-        for depth in from..self.funcs.len() {
-            let ctx = &mut self.funcs[depth];
-            if ctx.upvalues.insert(upvalue) && ctx.upvalues.len() > MAX_UPVALUES {
+        for ctx in &mut self.funcs[first..] {
+            ctx.upvalues.insert(upvalue);
+            if ctx.upvalues.len() > MAX_UPVALUES {
                 let line = self.chunk.source.line_of(ctx.f.span.start);
                 let message = format!(
                     "too many upvalues (limit is {MAX_UPVALUES}) in function at line {line}"
@@ -427,25 +434,12 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    fn local_kind(&self, func: FuncId, local: LocalId) -> LocalKind {
-        let ctx = self
-            .funcs
-            .iter()
-            .find(|c| c.id == func)
-            .expect("enclosing function");
-        ctx.f.local(local).kind
-    }
-
     /// The assignment target for a name, checking it isn't read-only.
     fn place_for_name(&mut self, name: ast::Name) -> LResult<hir::Place> {
-        self.count_upvalues(name)?;
-        let current = self.cur().id;
-        let (place, kind) = match self.resolve(name.sym) {
-            Resolved::Local(l) => (hir::Place::Local(l), self.local_kind(current, l)),
-            Resolved::Outer { func, local } => (
-                hir::Place::Outer { func, local },
-                self.local_kind(func, local),
-            ),
+        let to = self.resolve(name.sym);
+        self.count_upvalues(name, to)?;
+        let (func, local) = match to {
+            Resolved::Local { func, local } => (func, local),
             Resolved::Undeclared => return Err(self.undeclared(name)),
             Resolved::Global { constant: true } => return Err(self.assign_to_const(name)),
             Resolved::Global { constant: false } if name.sym == self.sym_env => {
@@ -456,7 +450,8 @@ impl<'a> Lowerer<'a> {
             }
             Resolved::Global { constant: false } => return self.global_place(name),
         };
-        let read_only = match kind {
+        let owner = &self.funcs[func];
+        let read_only = match owner.f.local(local).kind {
             LocalKind::Const | LocalKind::Close => true,
             // Lua 5.4's `for` variables are ordinary locals.
             LocalKind::ForControl => LUA.is_5_5(),
@@ -465,7 +460,11 @@ impl<'a> Lowerer<'a> {
         if read_only {
             return Err(self.assign_to_const(name));
         }
-        Ok(place)
+        if func == self.funcs.len() - 1 {
+            return Ok(hir::Place::Local(local));
+        }
+        let func = owner.id;
+        Ok(hir::Place::Outer { func, local })
     }
 
     // ---- blocks and statements ----------------------------------------------------------------
@@ -840,16 +839,13 @@ impl<'a> Lowerer<'a> {
             }
             StmtKind::GlobalFunction { name, func } => {
                 // `global f; global f = function ... end`: in scope inside its own body.
-                self.declare(Entry::Global {
-                    name: name.sym,
-                    constant: false,
-                });
+                self.declare_global(name.sym, false);
                 let of = FuncUse::Global(s, self.global_place(*name)?);
                 self.function(func, FunctionName::Global(name.sym), false, of);
             }
             StmtKind::GlobalAll { attrib } => {
                 let constant = self.global_attrib(*attrib)?;
-                self.declare(Entry::GlobalAll { constant });
+                self.scope().all_globals = Some(constant);
             }
             StmtKind::Goto(name) => self.goto(*name, s.span),
             StmtKind::Label(name) => {
@@ -1073,13 +1069,12 @@ impl<'a> Lowerer<'a> {
         let mut entries = Vec::with_capacity(names.len());
         for n in names {
             let constant = self.global_attrib(n.attrib.or(attrib))?;
-            entries.push(Entry::Global {
-                name: n.name.sym,
-                constant,
-            });
+            entries.push((n.name.sym, constant));
         }
         // Like `local`, the names come into scope after the whole statement.
-        entries.into_iter().for_each(|e| self.declare(e));
+        for (name, constant) in entries {
+            self.declare_global(name, constant);
+        }
         if values.is_empty() {
             return Ok(None);
         }
@@ -1185,17 +1180,17 @@ impl<'a> Lowerer<'a> {
     // ---- expressions --------------------------------------------------------------------------
 
     fn name_expr(&mut self, name: ast::Name) -> LResult<ExprId> {
-        self.count_upvalues(name)?;
-        let kind = match self.resolve(name.sym) {
-            Resolved::Local(l) => hir::ExprKind::Local(l),
-            Resolved::Outer { func, local } => hir::ExprKind::Outer { func, local },
+        let to = self.resolve(name.sym);
+        self.count_upvalues(name, to)?;
+        let kind = match to {
+            Resolved::Local { func, local } => self.local_expr(func, local),
             Resolved::Undeclared => return Err(self.undeclared(name)),
             Resolved::Global { .. } => match self.env() {
                 Env::Declared => return Err(self.env_is_global(name)),
                 Env::Chunk if name.sym == self.sym_env => hir::ExprKind::Env,
                 Env::Chunk => hir::ExprKind::Global(name.sym),
-                Env::Local(env) => {
-                    let obj = self.add_expr(env, name.span);
+                Env::Local { func, local } => {
+                    let obj = self.add_expr(self.local_expr(func, local), name.span);
                     let key = self.add_expr(hir::ExprKind::Str(name.sym), name.span);
                     hir::ExprKind::Index { obj, key }
                 }

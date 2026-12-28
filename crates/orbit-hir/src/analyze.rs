@@ -69,15 +69,24 @@ fn check_parents(chunk: &Chunk) -> Result<(), AnalysisError> {
             }
             _ => {}
         }
-        // The parent chain must reach the main function without looping.
-        let mut cur = f.parent;
-        let mut steps = 0;
-        while let Some(p) = cur {
-            steps += 1;
-            if steps > chunk.functions.len() {
-                return err("parent chain has a cycle");
+    }
+    // Every parent chain must reach the main function without looping.
+    let mut reaches_main = vec![false; chunk.functions.len()];
+    let mut chain = Vec::new();
+    for i in 0..chunk.functions.len() {
+        let mut cur = Some(FuncId::from_index(i));
+        while let Some(f) = cur.filter(|f| !reaches_main[f.index()]) {
+            chain.push(f);
+            if chain.len() > chunk.functions.len() {
+                return Err(AnalysisError {
+                    func: FuncId::from_index(i),
+                    message: "parent chain has a cycle".into(),
+                });
             }
-            cur = chunk.functions[p.index()].parent;
+            cur = chunk.functions[f.index()].parent;
+        }
+        for f in chain.drain(..) {
+            reaches_main[f.index()] = true;
         }
     }
     Ok(())
@@ -187,6 +196,7 @@ fn rewrite_outer(chunk: &mut Chunk) -> Result<(), AnalysisError> {
     order.sort_unstable();
     let mut sites: Vec<_> = sites.into_iter().map(Some).collect();
     let mut env_seen = vec![false; chunk.functions.len()];
+    let mut captured: Captured = vec![Vec::new(); chunk.functions.len()];
     for key in order {
         let (_, _, g, site, outer) = sites[key as u32 as usize].take().expect("site");
         let gid = FuncId::from_index(g);
@@ -204,7 +214,7 @@ fn rewrite_outer(chunk: &mut Chunk) -> Result<(), AnalysisError> {
             }
             continue;
         };
-        let cap = capture_for(chunk, gid, owner, local)?;
+        let cap = capture_for(chunk, &mut captured, gid, owner, local)?;
         let owner_local = &mut chunk.functions[owner.index()].locals[local.index()];
         owner_local.captured = true;
         if matches!(site, Site::Place { .. }) {
@@ -223,24 +233,36 @@ fn rewrite_outer(chunk: &mut Chunk) -> Result<(), AnalysisError> {
     Ok(())
 }
 
+/// The variables of enclosing functions that each function captures, by the function's index:
+/// its captures after the environment, as the owning function and its local.
+type Captured = Vec<Vec<(FuncId, LocalId)>>;
+
 /// The capture in `g` for local `local` of `owner`, adding captures along the parent chain.
 fn capture_for(
     chunk: &mut Chunk,
+    captured: &mut Captured,
     g: FuncId,
     owner: FuncId,
     local: LocalId,
 ) -> Result<CaptureId, AnalysisError> {
     let err = |message: String| AnalysisError { func: g, message };
-    // The functions from `g` out to the one directly inside `owner`.
-    let mut chain = vec![g];
-    let mut inner = g;
-    loop {
-        match chunk.functions[inner.index()].parent {
-            Some(parent) if parent == owner => break,
-            Some(parent) => {
-                chain.push(parent);
-                inner = parent;
+    // The functions from `g` outwards that don't capture the variable yet.
+    let mut missing = Vec::new();
+    let mut f = g;
+    let mut from = loop {
+        let known = &captured[f.index()];
+        if let Some(i) = known.iter().position(|&c| c == (owner, local)) {
+            let env = chunk.functions[f.index()].captures.len() - known.len();
+            let cap = CaptureId::from_index(env + i);
+            if f == g {
+                return Ok(cap);
             }
+            break CaptureFrom::ParentCapture(cap);
+        }
+        missing.push(f);
+        match chunk.functions[f.index()].parent {
+            Some(parent) if parent == owner => break CaptureFrom::ParentLocal(local),
+            Some(parent) => f = parent,
             None => {
                 return Err(err(format!(
                     "Outer names function {} which doesn't enclose it",
@@ -248,7 +270,7 @@ fn capture_for(
                 )));
             }
         }
-    }
+    };
     let name = match chunk.functions[owner.index()].locals.get(local.index()) {
         Some(l) => l.name,
         None => {
@@ -260,16 +282,12 @@ fn capture_for(
     };
     let name = name.unwrap_or_else(|| chunk.strings.intern(b"?"));
     // From the outermost in, each function captures from the one around it.
-    let mut from = CaptureFrom::ParentLocal(local);
     let mut cap = CaptureId(0);
-    for f in chain.into_iter().rev() {
+    for f in missing.into_iter().rev() {
         let captures = &mut chunk.functions[f.index()].captures;
-        let i = captures.iter().position(|c| c.from == from);
-        let i = i.unwrap_or_else(|| {
-            captures.push(Capture { name, from });
-            captures.len() - 1
-        });
-        cap = CaptureId::from_index(i);
+        cap = CaptureId::from_index(captures.len());
+        captures.push(Capture { name, from });
+        captured[f.index()].push((owner, local));
         from = CaptureFrom::ParentCapture(cap);
     }
     Ok(cap)

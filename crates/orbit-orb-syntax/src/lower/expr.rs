@@ -604,11 +604,7 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
     }
 
     fn is_bound(&self, sym: hir::StrId) -> bool {
-        self.funcs.iter().any(|f| {
-            f.scopes
-                .iter()
-                .any(|s| s.entries.iter().any(|e| e.0 == sym))
-        })
+        self.names.of(sym).any(|at| at.entry.is_some())
     }
 
     /// `Self` inside an `impl` block: the struct or enum being implemented.
