@@ -5,6 +5,7 @@ use orbit_bytecode::{
     Const, Constant, DebugInfo, FunctionName, LocalInfo, LocalSlot, MAX_CAPTURES, MAX_CONSTS,
     MAX_REGS, Offset, Op, OperandOrigin, Origin, UnlinkedProto,
 };
+use orbit_hir::StackFloor;
 use orbit_hir::{
     CaptureFrom, CaptureId, Chunk, ExprId, ExprKind, FuncId, Function, LocalId, SeededMap, Span,
     StmtKind, StrId,
@@ -163,6 +164,8 @@ pub(crate) struct FuncState<'a> {
     pub(crate) chain_depth: u32,
     /// The operand `chain_to` computed for the link it compiles next.
     pub(crate) ready: Option<crate::expr::Ready>,
+
+    stack_floor: StackFloor,
 }
 
 /// A goto's `Close` placeholder (its pc) and the to-be-closed locals open at the goto.
@@ -193,6 +196,7 @@ impl<'a> FuncState<'a> {
         id: FuncId,
         const_locals: &'a [Vec<Option<ConstVal>>],
         self_local: Option<LocalId>,
+        stack_floor: StackFloor,
     ) -> Self {
         let f = chunk.function(id);
         FuncState {
@@ -230,6 +234,7 @@ impl<'a> FuncState<'a> {
             loops: Vec::new(),
             chain_depth: 0,
             ready: None,
+            stack_floor,
         }
     }
 
@@ -431,6 +436,16 @@ impl<'a> FuncState<'a> {
             line: self.line,
             message: message.into(),
         }
+    }
+
+    /// Checked by the functions every level of nesting goes through: `stmt`, `expr_to`, `call`
+    /// and `cond`. The front ends check too, but some programs take more stack here.
+    #[inline]
+    pub fn check_stack(&self) -> Result<()> {
+        if self.stack_floor.reached() {
+            return Err(self.error("chunk has too many syntax levels"));
+        }
+        Ok(())
     }
 
     /// The error for a function or expression that runs out of registers.

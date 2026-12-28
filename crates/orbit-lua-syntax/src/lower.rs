@@ -6,12 +6,14 @@
 //! `_ENV`.
 
 use orbit_hir as hir;
-use orbit_hir::{BlockId, ExprId, FuncId, FunctionName, LabelId, LocalId, LocalKind, Span, StrId};
+use orbit_hir::{
+    BlockId, ExprId, FuncId, FunctionName, LabelId, LocalId, LocalKind, Span, StackFloor, StrId,
+};
 use orbit_lua_version::LUA;
 
 use crate::ast::{self, Ast, AttribKind, ExprKind, Field, StmtKind};
 use crate::lexer::Lexer;
-use crate::parser::near_token;
+use crate::parser::{TOO_DEEP, near_token};
 use orbit_hir::{Code, Diagnostic};
 
 /// Most upvalues one function may have, as in lua5.5 (`_ENV` counts when the function uses a
@@ -21,6 +23,15 @@ const MAX_UPVALUES: usize = 255;
 /// Lowers a parsed chunk to HIR, before the HIR's shared analysis (`orbit_hir::analyze`).
 /// `src` is the chunk's source text, which error messages quote.
 pub fn lower(ast: Ast, src: &[u8]) -> Result<hir::Chunk, Diagnostic> {
+    lower_within(ast, src, StackFloor::NONE)
+}
+
+/// [`lower`], giving an error instead of taking the native stack past `stack_floor`.
+pub(crate) fn lower_within(
+    ast: Ast,
+    src: &[u8],
+    stack_floor: StackFloor,
+) -> Result<hir::Chunk, Diagnostic> {
     let Ast {
         chunk,
         strings,
@@ -38,6 +49,7 @@ pub fn lower(ast: Ast, src: &[u8]) -> Result<hir::Chunk, Diagnostic> {
         sym_self: StrId(0),
         sym_env: StrId(0),
         chain_depth: 0,
+        stack_floor,
     };
     lx.sym_self = lx.chunk.strings.intern(b"self");
     lx.sym_env = lx.chunk.strings.intern(b"_ENV");
@@ -130,6 +142,7 @@ struct Lowerer<'a> {
     sym_env: StrId,
     /// How many chain links [`Lowerer::expr`] is lowering, one inside the other.
     chain_depth: u32,
+    stack_floor: StackFloor,
 }
 
 /// How deep [`Lowerer::expr`] recurses into chains (`a + b + c`, `a.b(c)[d]`) before it
@@ -200,6 +213,22 @@ impl Lowerer<'_> {
 
     fn error(&self, span: Span, message: impl Into<String>) -> Diagnostic {
         Diagnostic::error(span, self.line_of(span), Code::COMPILE, message)
+    }
+
+    /// Checked by the functions every level of nesting goes through: [`Lowerer::expr`] and
+    /// [`Lowerer::stmt`].
+    #[inline]
+    fn check_stack(&self, span: Span) -> LResult<()> {
+        if self.stack_floor.reached() {
+            return Err(self.too_deep(span));
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn too_deep(&self, span: Span) -> Diagnostic {
+        self.error(span, TOO_DEEP)
     }
 
     /// The error for an `Error` node, which only an error-recovering parse makes.
@@ -682,6 +711,7 @@ impl Lowerer<'_> {
 
     #[inline(never)]
     fn stmt(&mut self, s: &ast::Stmt, stmts: &mut Vec<hir::StmtId>) -> LResult<()> {
+        self.check_stack(s.span)?;
         // Like `Expr::at`: an assignment's stores and a declaration's checks report the
         // statement's last line, a numeric `for` the line of `do`, and a generic `for` the
         // line its iterator expressions start on.
@@ -1121,6 +1151,7 @@ impl Lowerer<'_> {
     /// opening their arguments.
     fn expr(&mut self, e: &ast::Expr) -> LResult<ExprId> {
         let span = e.span;
+        self.check_stack(span)?;
         let kind = match &e.kind {
             ExprKind::Nil => hir::ExprKind::Nil,
             ExprKind::True => hir::ExprKind::Bool(true),

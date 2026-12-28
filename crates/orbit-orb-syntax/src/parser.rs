@@ -9,7 +9,7 @@ use crate::ast::*;
 use crate::lexer::{Lexer, TemplatePart};
 use crate::token::{Keyword, Punct, Token, TokenKind};
 use orbit_hir::{Code, Diagnostic};
-use orbit_hir::{Span, StrId};
+use orbit_hir::{Span, StackFloor, StrId};
 
 /// Parser settings. The defaults are what the runtime uses; the other flags are for tools
 /// (`orbit-check`, a language server) and never change how a program runs.
@@ -36,6 +36,10 @@ pub struct ParseOptions {
     /// that must repeat exactly, such as benchmarks: whoever knows it can write a module whose
     /// names and constants all collide (`orbit_hir::HashSeed`).
     pub hash_seed: Option<u64>,
+    /// How far down the native stack parsing, lowering and compiling may go, for a thread whose
+    /// stack is too small for `max_depth` levels (`orbit_hir::StackFloor`). Past it, the program
+    /// gets the same error as one past `max_depth`.
+    pub stack_floor: StackFloor,
 }
 
 impl Default for ParseOptions {
@@ -48,9 +52,13 @@ impl Default for ParseOptions {
             keep_trivia: false,
             recover: false,
             hash_seed: None,
+            stack_floor: StackFloor::NONE,
         }
     }
 }
+
+/// The error for a module nested past [`ParseOptions::max_depth`] or its stack floor.
+pub(crate) const TOO_DEEP: &str = "expression or block nested too deeply";
 
 /// Parses one module. `chunk_name` is the name messages show, for example `main.orb`.
 pub fn parse(chunk_name: &str, src: &[u8]) -> Result<Ast, Diagnostic> {
@@ -141,6 +149,7 @@ fn parse_module(
         depth: 0,
         result_parens: false,
         max_depth: options.max_depth,
+        stack_floor: options.stack_floor,
         type_trees: options.type_trees,
         stub: options.stub,
         recover: options.recover,
@@ -202,6 +211,7 @@ struct Parser<'a> {
     /// The next type is a function's result, where a tuple may end with `...T`.
     result_parens: bool,
     max_depth: u32,
+    stack_floor: StackFloor,
     type_trees: bool,
     stub: bool,
     recover: bool,
@@ -570,8 +580,8 @@ impl Parser<'_> {
     #[inline(never)]
     fn enter(&mut self) -> PResult<()> {
         self.depth += 1;
-        if self.depth > self.max_depth {
-            return Err(self.error(self.tok.span, "expression or block nested too deeply"));
+        if self.depth > self.max_depth || self.stack_floor.reached() {
+            return Err(self.error(self.tok.span, TOO_DEEP));
         }
         Ok(())
     }

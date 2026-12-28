@@ -1,7 +1,9 @@
 //! [`Compiler`]: the front ends and the bytecode compiler, with no isolate.
 
 use orbit_compiler::bytecode::UnlinkedChunk;
+use orbit_hir::StackFloor;
 use orbit_lua_syntax::ParseOptions;
+use orbit_runtime::vm::CompileLimits;
 
 use crate::chunk::Chunk;
 use crate::error::{Error, ErrorKind};
@@ -32,23 +34,26 @@ impl Compiler {
         chunk_name: &str,
         language: Language,
     ) -> Result<UnlinkedChunk, SyntaxError> {
-        self.compile_seeded(src, chunk_name, language, None)
+        self.compile_within(src, chunk_name, language, None)
     }
 
-    /// [`Compiler::compile`] with the isolate's hash seed for the front
-    /// end's and the compiler's maps, so an isolate with a fixed seed
-    /// compiles the same way every run (`None`: a random seed).
-    pub(crate) fn compile_seeded(
+    /// [`Compiler::compile`] for an isolate, with its hash seed and what is
+    /// left of its native stack budget (`None`: a random seed and no
+    /// budget, only the parsers' limit of 200 levels).
+    pub(crate) fn compile_within(
         &self,
         src: &[u8],
         chunk_name: &str,
         language: Language,
-        hash_seed: Option<u64>,
+        limits: Option<CompileLimits>,
     ) -> Result<UnlinkedChunk, SyntaxError> {
+        let hash_seed = limits.map(|l| l.hash_seed);
+        let stack_floor = limits.map_or(StackFloor::NONE, |l| StackFloor::at(l.stack_floor));
         match language {
             Language::Auto | Language::Lua => {
                 let options = ParseOptions {
                     hash_seed,
+                    stack_floor,
                     ..ParseOptions::default()
                 };
                 self.compile_lua(src, chunk_name, &options)
@@ -56,6 +61,7 @@ impl Compiler {
             Language::OrbitScript => {
                 let options = orbit_orb_syntax::ParseOptions {
                     hash_seed,
+                    stack_floor,
                     ..orbit_orb_syntax::ParseOptions::default()
                 };
                 self.compile_orbitscript(src, chunk_name, &options)
@@ -84,7 +90,7 @@ impl Compiler {
     ) -> Result<UnlinkedChunk, SyntaxError> {
         let hir = orbit_lua_syntax::to_hir(chunk_name, src, options)
             .map_err(|d| SyntaxError(d.to_message(chunk_name)))?;
-        compile_hir(&hir)
+        compile_hir(&hir, options.stack_floor)
     }
 
     /// Parse, lower, analyse and compile OrbitScript source.
@@ -96,7 +102,7 @@ impl Compiler {
     ) -> Result<UnlinkedChunk, SyntaxError> {
         let hir = orbit_orb_syntax::to_hir(chunk_name, src, options)
             .map_err(|d| SyntaxError(d.to_message(chunk_name)))?;
-        compile_hir(&hir)
+        compile_hir(&hir, options.stack_floor)
     }
 
     /// The name messages show for a chunk whose source name is `source`
@@ -132,8 +138,12 @@ impl From<SyntaxError> for Error {
 }
 
 /// Compile analysed HIR from either front end.
-fn compile_hir(hir: &orbit_hir::Chunk) -> Result<UnlinkedChunk, SyntaxError> {
-    let chunk = orbit_compiler::compile(hir).map_err(|e| SyntaxError(e.to_string()))?;
+fn compile_hir(
+    hir: &orbit_hir::Chunk,
+    stack_floor: StackFloor,
+) -> Result<UnlinkedChunk, SyntaxError> {
+    let chunk =
+        orbit_compiler::compile_within(hir, stack_floor).map_err(|e| SyntaxError(e.to_string()))?;
     // Debug builds check the compiler against the binary-chunk verifier, so
     // every test that compiles Lua keeps the two in agreement.
     #[cfg(debug_assertions)]
@@ -150,10 +160,10 @@ fn compile_hir(hir: &orbit_hir::Chunk) -> Result<UnlinkedChunk, SyntaxError> {
 pub(crate) fn compile_lua(
     src: &[u8],
     chunk_name: &str,
-    hash_seed: u64,
+    limits: CompileLimits,
 ) -> Result<UnlinkedChunk, String> {
     Compiler
-        .compile_seeded(src, chunk_name, Language::Lua, Some(hash_seed))
+        .compile_within(src, chunk_name, Language::Lua, Some(limits))
         .map_err(|e| e.to_string())
 }
 
@@ -161,9 +171,9 @@ pub(crate) fn compile_lua(
 pub(crate) fn compile_orb(
     src: &[u8],
     chunk_name: &str,
-    hash_seed: u64,
+    limits: CompileLimits,
 ) -> Result<UnlinkedChunk, String> {
     Compiler
-        .compile_seeded(src, chunk_name, Language::OrbitScript, Some(hash_seed))
+        .compile_within(src, chunk_name, Language::OrbitScript, Some(limits))
         .map_err(|e| e.to_string())
 }

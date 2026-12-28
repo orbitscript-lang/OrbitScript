@@ -52,6 +52,7 @@ impl FuncState<'_> {
     }
 
     fn stmt(&mut self, s: StmtId) -> Result<()> {
+        self.check_stack()?;
         let stmt = self.f.stmt(s);
         self.at(stmt.span);
         match &stmt.kind {

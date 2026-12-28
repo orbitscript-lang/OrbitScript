@@ -210,6 +210,7 @@ impl FuncState<'_> {
             }
             return Ok(origin);
         }
+        self.check_stack()?;
         let expr = self.f.expr(e);
         self.at(expr.span);
         if (dst as usize) < self.active && self.writes_dst_early(e) {
@@ -778,6 +779,7 @@ impl FuncState<'_> {
     /// `tail`, emits `TailCall` instead of `Call`.
     pub(crate) fn call(&mut self, e: ExprId, func: u8, nresults: u8, tail: bool) -> Result<()> {
         debug_assert_eq!(func as usize + 1, self.free);
+        self.check_stack()?;
         let expr = self.f.expr(e);
         let (nargs, callee_origin) = match &expr.kind {
             ExprKind::Call { callee, args } => {
@@ -947,6 +949,7 @@ impl FuncState<'_> {
     /// Jumps to `target` if `e` is truthy (`jump_if`) or falsy (`!jump_if`), without
     /// materialising booleans for `not`, `and`, `or` and comparisons.
     pub(crate) fn cond(&mut self, e: ExprId, jump_if: bool, target: Label) -> Result<()> {
+        self.check_stack()?;
         let expr = self.f.expr(e);
         self.at(expr.span);
         if let Some(v) = self.const_of(e) {

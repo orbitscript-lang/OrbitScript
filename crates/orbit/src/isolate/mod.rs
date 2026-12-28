@@ -149,7 +149,10 @@ impl Config {
     /// native function, a library function such as `string.gsub`, or a C
     /// module calls a script function, the call nests on the native stack.
     /// Past this budget, or past 200 nested levels, the call that would go
-    /// deeper raises the script error `C stack overflow`.
+    /// deeper raises the script error `C stack overflow`. Compiling source
+    /// text (`load`, `require`, [`Scope::load`](crate::Scope::load))
+    /// recurses as deep as the source nests and keeps to the same budget:
+    /// source nested too deeply for what is left gets a syntax error.
     ///
     /// The thread that runs scripts needs this budget plus room for the
     /// host's own frames above its call into the isolate, and some 16 KiB

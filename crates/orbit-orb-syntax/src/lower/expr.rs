@@ -326,6 +326,7 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
     /// small (in debug builds especially).
     fn unchained(&mut self, e: &'a ast::Expr, out: &mut Vec<StmtId>) -> LResult<ExprId> {
         let span = e.span;
+        self.check_stack(span)?;
         let kind = match &e.kind {
             K::Nil => hir::ExprKind::Nil,
             K::True => hir::ExprKind::Bool(true),

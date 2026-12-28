@@ -51,6 +51,144 @@ fn a_small_thread_stack_gets_an_error_not_a_crash() {
     eprintln!("levels before the budget ran out: {}", out[2]);
 }
 
+/// A name, whether it is OrbitScript, and the program.
+type Nest = (&'static str, bool, fn(usize) -> String);
+
+/// Programs nesting one construct `n` deep, picked for how much stack each
+/// pass takes on them: parsing (function statements and matches), lowering
+/// (OrbitScript's right-associative operators), and compiling (calls and
+/// indexing).
+const NESTS: &[Nest] = &[
+    ("Lua functions", false, |n| {
+        format!("{}{}", "local function f() ".repeat(n), "end ".repeat(n))
+    }),
+    ("Lua ifs", false, |n| {
+        format!("local a {} {}", "if a then ".repeat(n), "end ".repeat(n))
+    }),
+    ("Lua tables", false, |n| {
+        format!("local x = {}1{}", "{".repeat(n), "}".repeat(n))
+    }),
+    ("Lua calls", false, |n| {
+        format!("local f; local x = {}1{}", "f(".repeat(n), ")".repeat(n))
+    }),
+    ("Lua indexing", false, |n| {
+        format!("local a; local x = {}1{}", "a[".repeat(n), "]".repeat(n))
+    }),
+    ("OrbitScript functions", true, |n| {
+        format!("{}{}", "fn f() {".repeat(n), "}".repeat(n))
+    }),
+    ("OrbitScript matches", true, |n| {
+        format!(
+            "let a = 1; {}1{}",
+            "match a { _ => ".repeat(n),
+            "}".repeat(n)
+        )
+    }),
+    ("OrbitScript operators", true, |n| {
+        format!("let x = {}1;", "1 ** ".repeat(n))
+    }),
+    ("OrbitScript calls", true, |n| {
+        format!("let f = 1; let x = {}1{};", "f(".repeat(n), ")".repeat(n))
+    }),
+];
+
+/// Source nested deeper than a small thread's stack has room for gets an
+/// error, never a crash: compiled by the host's outermost call, and by
+/// `load` with half of the budget already in use.
+#[test]
+fn deeply_nested_source_gets_an_error_on_a_small_stack() {
+    std::thread::Builder::new()
+        .stack_size(128 << 10)
+        .spawn(|| {
+            let mut iso =
+                Runtime::new().new_isolate(Config::default().native_stack_limit(64 << 10));
+            iso.scope(|s| {
+                let too_deep = |e: &str| {
+                    e.contains("too many syntax levels") || e.contains("nested too deeply")
+                };
+                for &(name, orb, nest) in NESTS {
+                    let file = if orb { "@t.orb" } else { "@t.lua" };
+                    let load = |src: &str| {
+                        s.load(Chunk::new(src).name(file))
+                            .map(drop)
+                            .map_err(|e| e.to_string())
+                    };
+                    load(&nest(1)).unwrap_or_else(|e| panic!("{name}: {e}"));
+                    // Every depth, so that each pass meets the floor.
+                    let mut accepted = 0;
+                    for n in 1..200 {
+                        match load(&nest(n)) {
+                            Ok(()) => accepted = n,
+                            Err(e) => assert!(too_deep(&e), "{name}: {e}"),
+                        }
+                    }
+                    eprintln!("{name}: {accepted} levels in 64 KiB");
+                }
+                // From inside nested calls.
+                s.globals().set(
+                    "callnow",
+                    s.create_function(|c| {
+                        let f: Function = c.check(0)?;
+                        let r = f.call(c.args()[1..].to_vec())?;
+                        c.ret(r)
+                    }),
+                )?;
+                for &(name, orb, nest) in NESTS {
+                    let src = "local text, file = ...
+                         local levels, last = 0
+                         local function f()
+                           local ok, e = load(text, file)
+                           last = ok and 'loaded' or e
+                           levels = levels + 1
+                           callnow(f)
+                         end
+                         pcall(f)
+                         return last, levels";
+                    let file = if orb { "@t.orb" } else { "@t.lua" };
+                    let out = s.load(Chunk::new(src).name("=t"))?.call((nest(6), file))?;
+                    let last = String::from_utf8_lossy(&out[0].to_display()?).into_owned();
+                    assert!(too_deep(&last), "{name}: {last}");
+                }
+                Ok::<_, Error>(())
+            })
+            .unwrap()
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// The other deep recursions scripts can cause have a fixed depth limit
+/// (string patterns, 200 calls of the matcher). They fit below the last
+/// nested call a small stack allows.
+#[test]
+fn a_pattern_at_its_depth_limit_fits_a_small_stack() {
+    std::thread::Builder::new()
+        .stack_size(128 << 10)
+        .spawn(|| {
+            let mut iso =
+                Runtime::new().new_isolate(Config::default().native_stack_limit(64 << 10));
+            orbit_std::install(&mut iso, &orbit_std::Options::default()).unwrap();
+            iso.exec(Chunk::new(
+                "local s, p = ('a'):rep(199), ('a?'):rep(199)
+                 local deepest, levels = 0, 0
+                 local function f()
+                   local _, e = s:find(p)
+                   deepest = e
+                   levels = levels + 1
+                   s:gsub('^a', f)
+                 end
+                 local ok, e = pcall(f)
+                 assert(not ok and e:find('C stack overflow'), e)
+                 assert(deepest == 199 and levels > 3)",
+            ))
+            .unwrap_or_else(|e| panic!("{e}"));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 /// Each kind of nested call, as a chunk that defines `f(d)`: `f` calls
 /// `mark()` and then, while `d > 0`, calls itself one level deeper through
 /// that kind of call. A row the interpreter runs without nesting on the
