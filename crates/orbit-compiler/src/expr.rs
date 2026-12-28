@@ -111,6 +111,19 @@ impl<'a> FuncState<'a> {
         self.expr_any(e, then)
     }
 
+    /// [`Self::operand`] for an instruction that may have no destination.
+    fn scratch_operand(
+        &mut self,
+        e: ExprId,
+        dst: Option<u8>,
+        then: impl FnOnce(&mut Self, Value) -> Result<Step> + 'a,
+    ) -> Result<Step> {
+        match dst {
+            Some(dst) => self.operand(e, dst, then),
+            None => self.expr_any(e, then),
+        }
+    }
+
     /// Evaluates `e` into a new temporary register, even if it's a local.
     pub(crate) fn expr_temp(
         &mut self,
@@ -465,7 +478,15 @@ impl<'a> FuncState<'a> {
                     c.place(end);
                     c.finish(None)
                 });
-                return self.compare_jump(op, lhs, rhs, at, false, is_false);
+                // A chain `a < b < c` holds each result in `dst`, however long it is.
+                let chain = matches!(
+                    self.f.expr(lhs).kind,
+                    ExprKind::Binary {
+                        op: BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge,
+                        ..
+                    }
+                );
+                return self.compare_jump(op, lhs, rhs, at, false, is_false, chain.then_some(dst));
             }
             // `k op x` with a numeric literal on the left reads it from the constant table.
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
@@ -1005,7 +1026,7 @@ impl<'a> FuncState<'a> {
                 op: op @ (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge),
                 lhs,
                 rhs,
-            } => self.compare_jump(op, lhs, rhs, expr.at, jump_if, target),
+            } => self.compare_jump(op, lhs, rhs, expr.at, jump_if, target, None),
             _ => {
                 self.tasks.push(Task::Free(self.free));
                 self.expr_any(e, move |c, (src, _)| {
@@ -1023,6 +1044,7 @@ impl<'a> FuncState<'a> {
 
     /// Evaluates `lhs op rhs` (left operand first) and jumps to `target` when the comparison's
     /// result equals `jump_if`. `a > b` is tested as `b < a`.
+    #[allow(clippy::too_many_arguments)]
     fn compare_jump(
         &mut self,
         op: BinOp,
@@ -1031,6 +1053,7 @@ impl<'a> FuncState<'a> {
         at: u32,
         jump_if: bool,
         target: Label,
+        dst: Option<u8>,
     ) -> Result<Step> {
         self.tasks.push(Task::Free(self.free));
         // A small integer literal on either side uses an immediate form.
@@ -1053,7 +1076,7 @@ impl<'a> FuncState<'a> {
                 (rhs, imm, flipped)
             }
             (None, None) => {
-                return self.expr_any(lhs, move |c, (x, _)| {
+                return self.scratch_operand(lhs, dst, move |c, (x, _)| {
                     c.expr_any(rhs, move |c, (y, _)| {
                         c.at_offset(at);
                         let off = 0;
@@ -1080,7 +1103,7 @@ impl<'a> FuncState<'a> {
                 });
             }
         };
-        self.expr_any(x, move |c, (a, _)| {
+        self.scratch_operand(x, dst, move |c, (a, _)| {
             c.at_offset(at);
             let off = 0;
             let want = jump_if;
