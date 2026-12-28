@@ -10,12 +10,13 @@
 //! metatable also links back to the enum with `__enum`, for `v as E`.
 
 use orbit_hir as hir;
-use orbit_hir::{ExprId, FuncId, FunctionName, LocalId, LocalKind, Span, StmtId, StrId};
+use orbit_hir::{ExprId, FuncId, FunctionName, LocalId, LocalKind, Span, StrId};
 
 use super::expr::Part;
 use super::mode::{Continue, Mode, Sym};
 use super::observe::Observer;
 use super::pattern::PathKind;
+use super::walk::{Step, Task};
 use super::{Binding, Dest, ImplCtx, ItemTag, LResult, Lowerer, Resolved, Target};
 use crate::ast::{self, ExprKind as K};
 use crate::code;
@@ -41,12 +42,26 @@ pub(super) struct FnSource<'a, S> {
     pub extent: Span,
 }
 
+/// The type an `impl` block adds to.
+#[derive(Clone, Copy)]
+struct ImplType {
+    /// The local that holds the type, and how many functions out it is.
+    local: LocalId,
+    depth: usize,
+    /// Its index in [`Lowerer::types`].
+    idx: usize,
+    is_enum: bool,
+    /// The function and the local that hold its methods table.
+    mfunc: FuncId,
+    methods: LocalId,
+}
+
 impl<'a, M: Mode<'a>> Lowerer<'a, M> {
     pub(super) fn at_module_level(&self) -> bool {
         self.funcs.len() == 1 && self.funcs[0].scopes.len() == 1
     }
 
-    pub(super) fn item(&mut self, item: &'a ast::Item, out: &mut Vec<StmtId>) -> LResult<()> {
+    pub(super) fn item(&mut self, item: &'a ast::Item) -> LResult<Step> {
         if item.is_pub && !self.at_module_level() {
             self.report(
                 item.span,
@@ -55,37 +70,40 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
             )?;
         }
         match &item.kind {
-            ast::ItemKind::Fn(f) => self.fn_item(item, f, out),
+            ast::ItemKind::Fn(f) => self.fn_item(item, f),
             ast::ItemKind::Const { name, ty, value } => {
                 self.observe_type(ty.as_ref());
                 let Some(value) = value else {
                     self.stub(item.span, "value")?;
-                    self.define_stub(*name, ItemTag::Const, out);
-                    return Ok(());
+                    self.define_stub(*name, ItemTag::Const);
+                    return self.done();
                 };
                 self.check_const(value)?;
-                let local = self.define_value_item(*name, ItemTag::Const, value, out)?;
-                self.export(item, *name, local, out);
-                Ok(())
+                self.single(value, move |lx, v| {
+                    // The name comes into scope after the value.
+                    let local = lx.define_value_item(*name, ItemTag::Const, v);
+                    lx.export(item, *name, local);
+                    lx.done()
+                })
             }
             ast::ItemKind::Struct(s) => {
                 let id = self.pending_id(s.name.sym);
-                let local = self.struct_def(s, item.span, out)?;
+                let local = self.struct_def(s, item.span)?;
                 let types = s.fields.iter().filter_map(|f| f.ty.as_ref());
                 self.observe_declared_types(id, &s.generics, item.span, types);
-                self.export(item, s.name, local, out);
-                Ok(())
+                self.export(item, s.name, local);
+                self.done()
             }
             ast::ItemKind::Enum(e) => {
                 let id = self.pending_id(e.name.sym);
-                let local = self.enum_def(e, item.span, out)?;
+                let local = self.enum_def(e, item.span)?;
                 let fields = e.variants.iter().filter_map(|v| v.fields.as_ref());
                 let types = fields.flatten().filter_map(|f| f.ty.as_ref());
                 self.observe_declared_types(id, &e.generics, item.span, types);
-                self.export(item, e.name, local, out);
-                Ok(())
+                self.export(item, e.name, local);
+                self.done()
             }
-            ast::ItemKind::Impl(i) => self.impl_block(i, item.span, out),
+            ast::ItemKind::Impl(i) => self.impl_block(i, item.span),
             // Aliases are for `orbit-check`; nothing runs.
             ast::ItemKind::TypeAlias { name, generics, ty } => {
                 if M::Observer::ACTIVE {
@@ -99,36 +117,35 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
                     self.observer.item_defined(id);
                     self.observe_declared_types(id, generics, item.span, std::iter::once(ty));
                 }
-                Ok(())
+                self.done()
             }
             ast::ItemKind::Error => {
                 self.unparsed(item.span)?;
-                Ok(())
+                self.done()
             }
-            ast::ItemKind::Use(u) => self.use_decl(u, item.span, out),
-            ast::ItemKind::Global { name, value } => {
-                let v = self.single(value, out)?;
-                self.push(
-                    out,
+            ast::ItemKind::Use(u) => {
+                self.use_decl(u, item.span)?;
+                self.done()
+            }
+            ast::ItemKind::Global { name, value } => self.single(value, move |lx, v| {
+                lx.push(
                     hir::StmtKind::Define {
                         targets: vec![hir::Place::Global(name.sym)],
                         values: vec![v].into(),
                     },
                     item.span,
                 );
-                let exported = item.is_pub && self.at_module_level();
-                let id = self
-                    .observer
-                    .global(*name, item.span, Some(value), exported);
-                self.bind_global(name.sym, id);
-                Ok(())
-            }
+                let exported = item.is_pub && lx.at_module_level();
+                let id = lx.observer.global(*name, item.span, Some(value), exported);
+                lx.bind_global(name.sym, id);
+                lx.done()
+            }),
             ast::ItemKind::Extern(names) => {
                 for n in names {
                     let id = self.observer.global(*n, n.span, None, false);
                     self.bind_global(n.sym, id);
                 }
-                Ok(())
+                self.done()
             }
         }
     }
@@ -158,12 +175,7 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
         self.observer.scope_closed();
     }
 
-    fn fn_item(
-        &mut self,
-        item: &'a ast::Item,
-        f: &'a ast::FnDecl,
-        out: &mut Vec<StmtId>,
-    ) -> LResult<()> {
+    fn fn_item(&mut self, item: &'a ast::Item, f: &'a ast::FnDecl) -> LResult<Step> {
         let source = |body, id| FnSource {
             sig: &f.sig,
             generics: &f.generics,
@@ -175,30 +187,38 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
         let Some(body) = &f.body else {
             self.stub(f.span, "body")?;
             let id = self.pending_id(f.name.sym);
-            self.define_stub(f.name, ItemTag::Fn, out);
-            self.function(source(FnBody::Absent, id), name, f.span)?;
-            return Ok(());
+            self.define_stub(f.name, ItemTag::Fn);
+            let source = source(FnBody::Absent, id);
+            return self.function(source, name, f.span, |lx, _| lx.done());
         };
-        let local = self.define_item(f.name, ItemTag::Fn, out, |lx, local, early, id, out| {
-            let func = lx.function(source(FnBody::Block(body), id), name, f.span)?;
-            if early {
+        // The function is in scope inside its own body, so it can recurse.
+        let (tag, declared, id) = self.take_pending(f.name.sym, ItemTag::Fn);
+        let local = match declared {
+            Some(l) => l,
+            None => self.new_local(Some(f.name.sym), f.name.span, LocalKind::Normal),
+        };
+        self.bind(
+            f.name.sym,
+            Binding {
+                target: Target::Local(local),
+                mutable: false,
+                item: Some(tag),
+            },
+            id,
+        );
+        self.observer.item_defined(id);
+        let source = source(FnBody::Block(body), id);
+        self.function(source, name, f.span, move |lx, func| {
+            if declared.is_some() {
                 // Declared early for a use before the definition.
                 let c = lx.add_expr(hir::ExprKind::Closure(func), f.span);
-                lx.push(
-                    out,
-                    hir::StmtKind::Assign {
-                        targets: vec![hir::Place::Local(local)],
-                        values: vec![c].into(),
-                    },
-                    f.span,
-                );
-                Ok(None)
+                lx.assign_local(local, c, f.span);
             } else {
-                Ok(Some(hir::StmtKind::LocalFunction { local, func }))
+                lx.push(hir::StmtKind::LocalFunction { local, func }, f.name.span);
             }
-        })?;
-        self.export(item, f.name, local, out);
-        Ok(())
+            lx.export(item, f.name, local);
+            lx.done()
+        })
     }
 
     fn bind_global(&mut self, sym: StrId, id: Sym<'a, M>) {
@@ -213,68 +233,13 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
         );
     }
 
-    /// Defines a function item. `build` gets its local, whether that was declared early (for
-    /// a use before the definition) and the observer's handle for the item, and returns the
-    /// statement to add, if any. The item is in scope inside its own body, so it can recurse.
-    fn define_item(
-        &mut self,
-        name: ast::Name,
-        tag: ItemTag,
-        out: &mut Vec<StmtId>,
-        build: impl FnOnce(
-            &mut Self,
-            LocalId,
-            bool,
-            Sym<'a, M>,
-            &mut Vec<StmtId>,
-        ) -> LResult<Option<hir::StmtKind>>,
-    ) -> LResult<LocalId> {
-        let (tag, early, id) = self.take_pending(name.sym, tag);
-        let local = match early {
-            Some(l) => l,
-            None => self.new_local(Some(name.sym), name.span, LocalKind::Normal),
-        };
-        self.bind(
-            name.sym,
-            Binding {
-                target: Target::Local(local),
-                mutable: false,
-                item: Some(tag),
-            },
-            id,
-        );
-        self.observer.item_defined(id);
-        if let Some(kind) = build(self, local, early.is_some(), id, out)? {
-            self.push(out, kind, name.span);
-        }
-        Ok(local)
-    }
-
-    /// Defines a `const` or a type's table: `let NAME = value` (or an assignment when the
-    /// item was declared early). The name comes into scope after the value.
-    fn define_value_item(
-        &mut self,
-        name: ast::Name,
-        tag: ItemTag,
-        value: &'a ast::Expr,
-        out: &mut Vec<StmtId>,
-    ) -> LResult<LocalId> {
-        let v = self.single(value, out)?;
-        Ok(self.define_value_item_expr(name, tag, v, out))
-    }
-
-    fn define_value_item_expr(
-        &mut self,
-        name: ast::Name,
-        tag: ItemTag,
-        v: ExprId,
-        out: &mut Vec<StmtId>,
-    ) -> LocalId {
+    /// Defines a `const` or a type's table: `let NAME = value` (or an assignment when the item
+    /// was declared early).
+    fn define_value_item(&mut self, name: ast::Name, tag: ItemTag, v: ExprId) -> LocalId {
         let (tag, early, id) = self.take_pending(name.sym, tag);
         let local = match early {
             Some(l) => {
                 self.push(
-                    out,
                     hir::StmtKind::Assign {
                         targets: vec![hir::Place::Local(l)],
                         values: vec![v].into(),
@@ -286,7 +251,6 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
             None => {
                 let l = self.new_local(Some(name.sym), name.span, LocalKind::Const);
                 self.push(
-                    out,
                     hir::StmtKind::Let {
                         locals: vec![l],
                         values: vec![v].into(),
@@ -310,13 +274,7 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
     }
 
     /// `exports.name = name` for a `pub` item.
-    fn export(
-        &mut self,
-        item: &'a ast::Item,
-        name: ast::Name,
-        local: LocalId,
-        out: &mut Vec<StmtId>,
-    ) {
+    fn export(&mut self, item: &'a ast::Item, name: ast::Name, local: LocalId) {
         if !item.is_pub {
             return;
         }
@@ -329,7 +287,6 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
         let key = self.str_expr(name.sym, name.span);
         let v = self.local_expr(local, name.span);
         self.push(
-            out,
             hir::StmtKind::Assign {
                 targets: vec![hir::Place::Index { obj, key }],
                 values: vec![v].into(),
@@ -349,9 +306,9 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
     }
 
     /// Brings a stub declaration's name into scope, once its error is reported.
-    fn define_stub(&mut self, name: ast::Name, tag: ItemTag, out: &mut Vec<StmtId>) {
+    fn define_stub(&mut self, name: ast::Name, tag: ItemTag) {
         let nil = self.error_expr(name.span);
-        self.define_value_item_expr(name, tag, nil, out);
+        self.define_value_item(name, tag, nil);
     }
 
     /// A `const` value must be a literal or another `const`.
@@ -395,13 +352,14 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
 
     // ---- functions ----------------------------------------------------------------------------
 
-    /// Lowers a function or closure into a new HIR function and returns its id.
+    /// Lowers a function or closure into a new HIR function and gives `then` its id.
     pub(super) fn function(
         &mut self,
         source: FnSource<'a, Sym<'a, M>>,
         name: FunctionName,
         span: Span,
-    ) -> LResult<FuncId> {
+        then: impl FnOnce(&mut Self, FuncId) -> LResult<Step> + 'a,
+    ) -> LResult<Step> {
         let id = self.begin_function(name, span);
         self.observer.function_opened(source.item, source.extent);
         let outer = self.generics.len();
@@ -409,11 +367,13 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
             let id = self.observer.generic(g, source.item);
             self.generics.push((g.name.sym, id));
         }
-        let result = self.function_contents(source.sig, source.body, source.extent);
-        self.generics.truncate(outer);
-        self.observer.scope_closed();
-        self.end_function(id);
-        result.map(|()| id)
+        self.then(move |lx| {
+            lx.generics.truncate(outer);
+            lx.observer.scope_closed();
+            lx.end_function(id);
+            then(lx, id)
+        });
+        self.function_contents(source.sig, source.body, source.extent)
     }
 
     fn function_contents(
@@ -421,7 +381,7 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
         sig: &'a ast::FnSig,
         body: FnBody<'a>,
         extent: Span,
-    ) -> LResult<()> {
+    ) -> LResult<Step> {
         let mut seen: Vec<StrId> = Vec::new();
         if M::Observer::ACTIVE {
             for ty in [&sig.self_ty, &sig.rest_ty, &sig.ret] {
@@ -459,28 +419,32 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
             let id = self.observer.rest_param(rest, sig.rest_ty.as_ref());
             self.bind_local(rest.sym, local, false, id);
         }
-        let mut stmts = Vec::new();
-        let body_span = match body {
-            FnBody::Block(b) => {
-                self.block_into(b, &Dest::Return, &mut stmts)?;
-                b.span
-            }
-            FnBody::Expr(e) => {
-                if let K::Block(b) = &e.kind {
-                    self.block_into(b, &Dest::Return, &mut stmts)?;
-                } else {
-                    self.open_scope(e.span);
-                    let r = self.tail(e, &Dest::Return, &mut stmts);
-                    self.close_scope(&mut stmts, e.span);
-                    r?;
-                }
-                e.span
-            }
+        let body_span = match &body {
+            FnBody::Block(b) => b.span,
+            FnBody::Expr(e) => e.span,
             FnBody::Absent => extent,
         };
-        let block = self.new_block(stmts, body_span);
-        self.f().body = block;
-        Ok(())
+        self.open_list();
+        self.then(move |lx| {
+            let block = lx.close_block(body_span);
+            lx.f().body = block;
+            lx.done()
+        });
+        match body {
+            FnBody::Block(b) => self.block_into(b, Dest::Return),
+            FnBody::Expr(e) => {
+                if let K::Block(b) = &e.kind {
+                    return self.block_into(b, Dest::Return);
+                }
+                self.open_scope(e.span);
+                self.then(|lx| {
+                    lx.close_scope(e.span);
+                    lx.done()
+                });
+                self.start(Task::Tail(e, Dest::Return))
+            }
+            FnBody::Absent => self.done(),
+        }
     }
 
     // ---- structs and enums --------------------------------------------------------------------
@@ -498,22 +462,17 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
     }
 
     /// `local <methods> = {}`, recorded as the type's methods table.
-    fn methods_table(&mut self, idx: usize, span: Span, out: &mut Vec<StmtId>) -> LocalId {
+    fn methods_table(&mut self, idx: usize, span: Span) -> LocalId {
         let table = self.add_expr(hir::ExprKind::Table(Vec::new()), span);
-        let methods = self.temp(Some(table), span, out);
+        let methods = self.temp(Some(table), span);
         let id = self.cur().id;
         self.types[idx].methods = Some((id, methods));
         methods
     }
 
-    fn struct_def(
-        &mut self,
-        s: &'a ast::StructDecl,
-        span: Span,
-        out: &mut Vec<StmtId>,
-    ) -> LResult<LocalId> {
+    fn struct_def(&mut self, s: &'a ast::StructDecl, span: Span) -> LResult<LocalId> {
         let idx = self.type_index(s.name);
-        let methods = self.methods_table(idx, span, out);
+        let methods = self.methods_table(idx, span);
         let mut seen = Vec::new();
         for f in &s.fields {
             if seen.contains(&f.name.sym) {
@@ -536,17 +495,12 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
             ]),
             span,
         );
-        Ok(self.define_value_item_expr(s.name, ItemTag::Type(idx), table, out))
+        Ok(self.define_value_item(s.name, ItemTag::Type(idx), table))
     }
 
-    fn enum_def(
-        &mut self,
-        e: &'a ast::EnumDecl,
-        span: Span,
-        out: &mut Vec<StmtId>,
-    ) -> LResult<LocalId> {
+    fn enum_def(&mut self, e: &'a ast::EnumDecl, span: Span) -> LResult<LocalId> {
         let idx = self.type_index(e.name);
-        let methods = self.methods_table(idx, span, out);
+        let methods = self.methods_table(idx, span);
         // E = { __name = "E" }, the name `as` errors use.
         let k = self.str_expr(self.syms.name, span);
         let n = self.str_expr(e.name.sym, span);
@@ -554,7 +508,7 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
             hir::ExprKind::Table(vec![hir::TableEntry::Keyed(k, n)]),
             span,
         );
-        let local = self.define_value_item_expr(e.name, ItemTag::Type(idx), ns, out);
+        let local = self.define_value_item(e.name, ItemTag::Type(idx), ns);
         let enum_key = self.intern(b"__enum");
 
         let mut seen = Vec::new();
@@ -596,7 +550,7 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
                     None => {
                         let func = self.freeze_fn(span);
                         let c = self.add_expr(hir::ExprKind::Closure(func), span);
-                        let f = self.temp(Some(c), span, out);
+                        let f = self.temp(Some(c), span);
                         freeze = Some(f);
                         f
                     }
@@ -612,7 +566,6 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
             let obj = self.local_expr(local, v.span);
             let key = self.str_expr(v.name.sym, v.span);
             self.push(
-                out,
                 hir::StmtKind::Assign {
                     targets: vec![hir::Place::Index { obj, key }],
                     values: vec![value].into(),
@@ -632,9 +585,9 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
         let e = self.func_local_ref(outer, enum_local, span);
         let meta = self.field(e, variant, span);
         let call = self.call_global(self.syms.setmetatable, vec![tv, meta], span);
-        let mut stmts = Vec::new();
-        self.push(&mut stmts, hir::StmtKind::Return(vec![call].into()), span);
-        let block = self.new_block(stmts, span);
+        self.open_list();
+        self.push(hir::StmtKind::Return(vec![call].into()), span);
+        let block = self.close_block(span);
         self.f().body = block;
         self.end_function(id);
         id
@@ -660,24 +613,22 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
         );
         let level = self.add_expr(hir::ExprKind::Int(2), span);
         let call = self.call_global(self.syms.error, vec![msg, level], span);
-        let mut stmts = Vec::new();
-        self.push(&mut stmts, hir::StmtKind::Eval(call), span);
-        let block = self.new_block(stmts, span);
+        self.open_list();
+        self.push(hir::StmtKind::Eval(call), span);
+        let block = self.close_block(span);
         self.f().body = block;
         self.end_function(id);
         id
     }
 
-    /// `Path { field: value, shorthand }`: `setmetatable({ ... }, Path)`.
-    pub(super) fn struct_lit(
+    /// Reports what a struct literal gets wrong about its fields. It is lowered as written all the
+    /// same, a table with the fields it gives.
+    fn check_struct_lit(
         &mut self,
         path: &'a ast::Expr,
         fields: &'a [ast::FieldInit],
         span: Span,
-        out: &mut Vec<StmtId>,
-    ) -> LResult<ExprId> {
-        // After any of the errors here the literal is lowered as written, a table with the
-        // fields it gives.
+    ) -> LResult<()> {
         let kind = self.path_kind(path)?;
         match kind {
             PathKind::Enum(idx) => {
@@ -729,36 +680,41 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
                 )?;
             }
         }
-        let mut parts = Vec::with_capacity(fields.len());
-        for f in fields {
-            match &f.value {
-                Some(v) => parts.push(Part::Expr(v)),
-                // A shorthand field reads the local of the same name.
-                None => parts.push(Part::Name(f.name)),
-            }
-        }
-        let (ids, _) = self.parts(&parts, out)?;
-        // The path comes last, and needs no statements that could change the fields' values.
-        let (meta, target) = self.path_expr(path, out)?;
-        let mut entries = Vec::with_capacity(fields.len());
-        for (f, &v) in fields.iter().zip(&ids) {
-            self.observer.field(target, f.name);
-            let k = self.str_expr(f.name.sym, f.name.span);
-            entries.push(hir::TableEntry::Keyed(k, v));
-        }
-        let table = self.add_expr(hir::ExprKind::Table(entries), span);
-        let call = self.call_global(self.syms.setmetatable, vec![table, meta], span);
-        Ok(self.add_expr(hir::ExprKind::First(call), span))
+        Ok(())
+    }
+
+    /// `Path { field: value, shorthand }`: `setmetatable({ ... }, Path)`.
+    pub(super) fn struct_lit(
+        &mut self,
+        path: &'a ast::Expr,
+        fields: &'a [ast::FieldInit],
+        span: Span,
+    ) -> LResult<Step> {
+        self.check_struct_lit(path, fields, span)?;
+        let parts = fields.iter().map(|f| match &f.value {
+            Some(v) => Part::Expr(v),
+            // A shorthand field reads the local of the same name.
+            None => Part::Name(f.name),
+        });
+        self.parts(parts.collect(), move |lx, ids| {
+            // The path comes last, and needs no statements that could change the fields' values.
+            lx.path_expr(path, move |lx, meta, target| {
+                let mut entries = Vec::with_capacity(fields.len());
+                for (f, &v) in fields.iter().zip(&ids) {
+                    lx.observer.field(target, f.name);
+                    let k = lx.str_expr(f.name.sym, f.name.span);
+                    entries.push(hir::TableEntry::Keyed(k, v));
+                }
+                let table = lx.add_expr(hir::ExprKind::Table(entries), span);
+                let call = lx.call_global(lx.syms.setmetatable, vec![table, meta], span);
+                lx.give(hir::ExprKind::First(call), span)
+            })
+        })
     }
 
     // ---- impl ---------------------------------------------------------------------------------
 
-    fn impl_block(
-        &mut self,
-        i: &'a ast::ImplDecl,
-        span: Span,
-        out: &mut Vec<StmtId>,
-    ) -> LResult<()> {
+    fn impl_block(&mut self, i: &'a ast::ImplDecl, span: Span) -> LResult<Step> {
         let (r, target) = self.resolve_observed(i.target)?;
         // For the observer the block is a scope, which holds its generic parameters.
         self.observer.scope_opened(span);
@@ -773,11 +729,13 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
                 self.observe_type(Some(arg));
             }
         }
-        let result = self.impl_members(i, r, target, out);
-        self.generics.truncate(outer);
-        self.observer.impl_closed();
-        self.observer.scope_closed();
-        result
+        self.then(move |lx| {
+            lx.generics.truncate(outer);
+            lx.observer.impl_closed();
+            lx.observer.scope_closed();
+            lx.done()
+        });
+        self.impl_members(i, r, target)
     }
 
     fn impl_members(
@@ -785,8 +743,7 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
         i: &'a ast::ImplDecl,
         r: Resolved,
         target: Sym<'a, M>,
-        out: &mut Vec<StmtId>,
-    ) -> LResult<()> {
+    ) -> LResult<Step> {
         let (depth, type_local, idx) = match r {
             Resolved::Local {
                 depth,
@@ -826,191 +783,220 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
             }
             return self.impl_without_type(i, target);
         };
-        let is_enum = self.types[idx].variants.is_some();
         self.impls.push(ImplCtx {
             target: i.target,
             id: target,
         });
-        let result = (|| {
-            for m in &i.members {
-                let (name, mspan) = match &m.kind {
-                    ast::ItemKind::Fn(f) => (f.name, f.span),
-                    ast::ItemKind::Const { name, .. } => (*name, m.span),
-                    ast::ItemKind::Error => {
-                        self.unparsed(m.span)?;
-                        continue;
-                    }
-                    _ => unreachable!("the parser allows `fn` and `const` in `impl`"),
-                };
-                let member = self.observer.impl_member(m);
-                let text = self.chunk.strings.get(name.sym).to_vec();
-                let is_meta = text.starts_with(b"__");
-                if is_enum
-                    && !is_meta
-                    && self.types[idx]
-                        .variants
-                        .as_ref()
-                        .expect("enum")
-                        .iter()
-                        .any(|v| v.0 == name.sym)
-                {
-                    self.report(
-                        name.span,
-                        code::DUPLICATE_MEMBER,
-                        format!(
-                            "`{}` is already a variant of this enum",
-                            self.text(name.sym)
-                        ),
-                    )?;
-                }
-                if !is_meta {
-                    // Methods and associated functions share the type table.
-                    if self.types[idx].members.contains(&name.sym) {
-                        self.report(
-                            name.span,
-                            code::DUPLICATE_MEMBER,
-                            format!("`{}` is already defined for this type", self.text(name.sym)),
-                        )?;
-                    }
-                    self.types[idx].members.push(name.sym);
-                }
-                let (value, has_self) = match &m.kind {
-                    ast::ItemKind::Fn(f) => {
-                        let has_self = f.sig.self_param.is_some();
-                        let fname = if has_self {
-                            FunctionName::Method(name.sym)
-                        } else {
-                            FunctionName::Field(name.sym)
-                        };
-                        let source = |body| FnSource {
-                            sig: &f.sig,
-                            generics: &f.generics,
-                            body,
-                            item: member,
-                            extent: m.span,
-                        };
-                        let Some(body) = &f.body else {
-                            self.stub(f.span, "body")?;
-                            self.function(source(FnBody::Absent), fname, f.span)?;
-                            continue;
-                        };
-                        let func = self.function(source(FnBody::Block(body)), fname, f.span)?;
-                        (
-                            self.add_expr(hir::ExprKind::Closure(func), f.span),
-                            has_self,
-                        )
-                    }
-                    ast::ItemKind::Const { ty, value, .. } => {
-                        self.observe_type(ty.as_ref());
-                        let Some(value) = value else {
-                            self.stub(m.span, "value")?;
-                            continue;
-                        };
-                        self.check_const(value)?;
-                        (self.single(value, out)?, false)
-                    }
-                    _ => unreachable!(),
-                };
-                let value = if is_meta && name.sym == self.syms.index {
-                    self.index_wrapper(value, mfunc, methods, mspan, out)
-                } else {
-                    value
-                };
-                // Where it goes: the metatable(s), or the type itself, and a method also in the
-                // methods table, so `P::method(p)` works wherever `P` is reachable.
-                let mut targets: Vec<ExprId> = Vec::new();
-                if is_meta {
-                    if is_enum {
-                        let variants = self.types[idx].variants.clone().expect("enum");
-                        for (vname, fields) in variants {
-                            let t = self.local_ref(depth, type_local, mspan);
-                            let v = self.field(t, vname, mspan);
-                            let meta = if fields.is_some() {
-                                v
-                            } else {
-                                let c = self.call_global(self.syms.getmetatable, vec![v], mspan);
-                                self.add_expr(hir::ExprKind::First(c), mspan)
-                            };
-                            targets.push(meta);
-                        }
-                    } else {
-                        targets.push(self.local_ref(depth, type_local, mspan));
-                    }
-                } else if has_self {
-                    targets.push(self.func_local_ref(mfunc, methods, mspan));
-                    targets.push(self.local_ref(depth, type_local, mspan));
-                } else {
-                    targets.push(self.local_ref(depth, type_local, mspan));
-                }
-                let value = if targets.len() > 1 {
-                    let t = self.temp(Some(value), mspan, out);
-                    Some(t)
-                } else {
-                    None
-                }
-                .map_or(value, |t| self.local_expr(t, mspan));
-                let shared = targets.len() > 1;
-                for (n, obj) in targets.into_iter().enumerate() {
-                    let v = if n == 0 || !shared {
-                        value
-                    } else {
-                        self.copy_stable(value)
-                    };
-                    let key = self.str_expr(name.sym, name.span);
-                    self.push(
-                        out,
-                        hir::StmtKind::Assign {
-                            targets: vec![hir::Place::Index { obj, key }],
-                            values: vec![v].into(),
-                        },
-                        m.span,
-                    );
-                }
+        self.then(|lx| {
+            lx.impls.pop();
+            lx.done()
+        });
+        self.members(
+            &i.members,
+            ImplType {
+                depth,
+                local: type_local,
+                idx,
+                is_enum: self.types[idx].variants.is_some(),
+                mfunc,
+                methods,
+            },
+        )
+    }
+
+    /// The members of an `impl` block for the type `ty`.
+    fn members(&mut self, members: &'a [ast::Item], ty: ImplType) -> LResult<Step> {
+        let Some((m, rest)) = members.split_first() else {
+            return self.done();
+        };
+        self.then(move |lx| lx.members(rest, ty));
+        let (name, mspan) = match &m.kind {
+            ast::ItemKind::Fn(f) => (f.name, f.span),
+            ast::ItemKind::Const { name, .. } => (*name, m.span),
+            ast::ItemKind::Error => {
+                self.unparsed(m.span)?;
+                return self.done();
             }
-            Ok(())
-        })();
-        self.impls.pop();
-        result
+            _ => unreachable!("the parser allows `fn` and `const` in `impl`"),
+        };
+        let member = self.observer.impl_member(m);
+        let is_meta = self.chunk.strings.get(name.sym).starts_with(b"__");
+        if !is_meta {
+            self.add_member(name, ty)?;
+        }
+        match &m.kind {
+            ast::ItemKind::Fn(f) => {
+                let has_self = f.sig.self_param.is_some();
+                let fname = if has_self {
+                    FunctionName::Method(name.sym)
+                } else {
+                    FunctionName::Field(name.sym)
+                };
+                let source = |body| FnSource {
+                    sig: &f.sig,
+                    generics: &f.generics,
+                    body,
+                    item: member,
+                    extent: m.span,
+                };
+                let Some(body) = &f.body else {
+                    self.stub(f.span, "body")?;
+                    let source = source(FnBody::Absent);
+                    return self.function(source, fname, f.span, |lx, _| lx.done());
+                };
+                let source = source(FnBody::Block(body));
+                self.function(source, fname, f.span, move |lx, func| {
+                    let value = lx.add_expr(hir::ExprKind::Closure(func), f.span);
+                    lx.define_member(name, value, ty, is_meta, has_self, mspan, m.span)
+                })
+            }
+            ast::ItemKind::Const { ty: ann, value, .. } => {
+                self.observe_type(ann.as_ref());
+                let Some(value) = value else {
+                    self.stub(m.span, "value")?;
+                    return self.done();
+                };
+                self.check_const(value)?;
+                self.single(value, move |lx, value| {
+                    lx.define_member(name, value, ty, is_meta, false, mspan, m.span)
+                })
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// Notes a method, associated function or constant of `ty`, which share the type's table
+    /// with an enum's variants.
+    fn add_member(&mut self, name: ast::Name, ty: ImplType) -> LResult<()> {
+        let info = &self.types[ty.idx];
+        let variants = info.variants.as_deref().unwrap_or_default();
+        if variants.iter().any(|v| v.0 == name.sym) {
+            self.report(
+                name.span,
+                code::DUPLICATE_MEMBER,
+                format!(
+                    "`{}` is already a variant of this enum",
+                    self.text(name.sym)
+                ),
+            )?;
+        }
+        if self.types[ty.idx].members.contains(&name.sym) {
+            self.report(
+                name.span,
+                code::DUPLICATE_MEMBER,
+                format!("`{}` is already defined for this type", self.text(name.sym)),
+            )?;
+        }
+        self.types[ty.idx].members.push(name.sym);
+        Ok(())
+    }
+
+    /// Puts the member `name` of `ty` where it goes: the metatable(s), or the type itself, and a
+    /// method also in the methods table, so `P::method(p)` works wherever `P` is reachable.
+    #[allow(clippy::too_many_arguments)]
+    fn define_member(
+        &mut self,
+        name: ast::Name,
+        mut value: ExprId,
+        ty: ImplType,
+        is_meta: bool,
+        has_self: bool,
+        mspan: Span,
+        span: Span,
+    ) -> LResult<Step> {
+        if is_meta && name.sym == self.syms.index {
+            value = self.index_wrapper(value, ty.mfunc, ty.methods, mspan);
+        }
+        let mut targets: Vec<ExprId> = Vec::new();
+        if is_meta && ty.is_enum {
+            let variants = self.types[ty.idx].variants.clone().expect("enum");
+            for (vname, fields) in variants {
+                let t = self.local_ref(ty.depth, ty.local, mspan);
+                let v = self.field(t, vname, mspan);
+                let meta = if fields.is_some() {
+                    v
+                } else {
+                    let c = self.call_global(self.syms.getmetatable, vec![v], mspan);
+                    self.add_expr(hir::ExprKind::First(c), mspan)
+                };
+                targets.push(meta);
+            }
+        } else {
+            if has_self && !is_meta {
+                targets.push(self.func_local_ref(ty.mfunc, ty.methods, mspan));
+            }
+            targets.push(self.local_ref(ty.depth, ty.local, mspan));
+        }
+        if targets.len() > 1 {
+            let t = self.temp(Some(value), mspan);
+            value = self.local_expr(t, mspan);
+        }
+        for (n, obj) in targets.into_iter().enumerate() {
+            if n > 0 {
+                value = self.copy_stable(value);
+            }
+            let key = self.str_expr(name.sym, name.span);
+            self.push(
+                hir::StmtKind::Assign {
+                    targets: vec![hir::Place::Index { obj, key }],
+                    values: vec![value].into(),
+                },
+                span,
+            );
+        }
+        self.done()
     }
 
     /// What is left of an `impl` block whose target isn't a type it can add to, once that
     /// error is reported: the errors inside its members. `Self` and the target's name stand
     /// for nothing in them.
-    fn impl_without_type(&mut self, i: &'a ast::ImplDecl, target: Sym<'a, M>) -> LResult<()> {
-        let mut dropped = Vec::new();
+    fn impl_without_type(&mut self, i: &'a ast::ImplDecl, target: Sym<'a, M>) -> LResult<Step> {
+        self.open_list();
         self.open_scope(i.target.span);
         self.bind(i.target.sym, Binding::UNRESOLVED, target);
         self.impls.push(ImplCtx {
             target: i.target,
             id: target,
         });
-        for m in &i.members {
-            match &m.kind {
-                ast::ItemKind::Fn(f) => {
-                    let member = self.observer.impl_member(m);
-                    let source = FnSource {
-                        sig: &f.sig,
-                        generics: &f.generics,
-                        body: f.body.as_ref().map_or(FnBody::Absent, FnBody::Block),
-                        item: member,
-                        extent: m.span,
-                    };
-                    self.function(source, FunctionName::Field(f.name.sym), f.span)?;
-                }
-                ast::ItemKind::Const { ty, value, .. } => {
-                    self.observer.impl_member(m);
-                    self.observe_type(ty.as_ref());
-                    if let Some(value) = value {
-                        self.check_const(value)?;
-                        self.only_check(value)?;
-                    }
-                }
-                _ => {}
+        self.then(|lx| {
+            lx.impls.pop();
+            lx.close_scope(i.target.span);
+            lx.close_list();
+            lx.done()
+        });
+        self.members_without_type(&i.members)
+    }
+
+    fn members_without_type(&mut self, members: &'a [ast::Item]) -> LResult<Step> {
+        let Some((m, rest)) = members.split_first() else {
+            return self.done();
+        };
+        self.then(|lx| lx.members_without_type(rest));
+        match &m.kind {
+            ast::ItemKind::Fn(f) => {
+                let member = self.observer.impl_member(m);
+                let source = FnSource {
+                    sig: &f.sig,
+                    generics: &f.generics,
+                    body: f.body.as_ref().map_or(FnBody::Absent, FnBody::Block),
+                    item: member,
+                    extent: m.span,
+                };
+                self.function(source, FunctionName::Field(f.name.sym), f.span, |lx, _| {
+                    lx.done()
+                })
             }
+            ast::ItemKind::Const { ty, value, .. } => {
+                self.observer.impl_member(m);
+                self.observe_type(ty.as_ref());
+                let Some(value) = value else {
+                    return self.done();
+                };
+                self.check_const(value)?;
+                self.only_check(value)
+            }
+            _ => self.done(),
         }
-        self.impls.pop();
-        self.close_scope(&mut dropped, i.target.span);
-        Ok(())
     }
 
     /// A user `__index` replaces `__index = methods`, so it is wrapped: methods first, then
@@ -1021,19 +1007,18 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
         mfunc: FuncId,
         methods: LocalId,
         span: Span,
-        out: &mut Vec<StmtId>,
     ) -> ExprId {
         let is_fn = matches!(self.f().expr(user).kind, hir::ExprKind::Closure(_));
-        let user_local = self.temp(Some(user), span, out);
+        let user_local = self.temp(Some(user), span);
         let outer = self.cur().id;
         let id = self.begin_function(FunctionName::Method(self.syms.index), span);
         let t = self.f().add_param(None, span);
         let k = self.f().add_param(None, span);
-        let mut stmts = Vec::new();
+        self.open_list();
         let m = self.func_local_ref(mfunc, methods, span);
         let kv = self.local_expr(k, span);
         let found = self.add_expr(hir::ExprKind::Index { obj: m, key: kv }, span);
-        let found_local = self.temp(Some(found), span, &mut stmts);
+        let found_local = self.temp(Some(found), span);
         let fl = self.local_expr(found_local, span);
         let nil = self.add_expr(hir::ExprKind::Nil, span);
         let cond = self.add_expr(
@@ -1044,12 +1029,11 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
             },
             span,
         );
-        let mut ret = Vec::new();
+        self.open_list();
         let fl = self.local_expr(found_local, span);
-        self.push(&mut ret, hir::StmtKind::Return(vec![fl].into()), span);
-        let ret = self.new_block(ret, span);
+        self.push(hir::StmtKind::Return(vec![fl].into()), span);
+        let ret = self.close_block(span);
         self.push(
-            &mut stmts,
             hir::StmtKind::If {
                 arms: vec![(cond, ret)],
                 else_: None,
@@ -1070,8 +1054,8 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
         } else {
             self.add_expr(hir::ExprKind::Index { obj: u, key: kv }, span)
         };
-        self.push(&mut stmts, hir::StmtKind::Return(vec![result].into()), span);
-        let block = self.new_block(stmts, span);
+        self.push(hir::StmtKind::Return(vec![result].into()), span);
+        let block = self.close_block(span);
         self.f().body = block;
         self.end_function(id);
         self.add_expr(hir::ExprKind::Closure(id), span)
@@ -1079,7 +1063,7 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
 
     // ---- use ----------------------------------------------------------------------------------
 
-    fn use_decl(&mut self, u: &'a ast::UseDecl, span: Span, out: &mut Vec<StmtId>) -> LResult<()> {
+    fn use_decl(&mut self, u: &'a ast::UseDecl, span: Span) -> LResult<()> {
         if !self.at_module_level() {
             self.report(span, code::NESTED_USE, "`use` must be at module level")?;
         }
@@ -1093,7 +1077,6 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
                 let name = alias.unwrap_or(*u.path.last().expect("path"));
                 let local = self.new_local(Some(name.sym), name.span, LocalKind::Const);
                 self.push(
-                    out,
                     hir::StmtKind::Let {
                         locals: vec![local],
                         values: vec![req].into(),
@@ -1112,7 +1095,7 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
                 );
             }
             ast::UseTail::Members(members) => {
-                let m = self.temp(Some(req), span, out);
+                let m = self.temp(Some(req), span);
                 let mut locals = Vec::with_capacity(members.len());
                 let mut values = Vec::with_capacity(members.len());
                 for (field, alias) in members {
@@ -1122,7 +1105,6 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
                     values.push(self.field(mv, field.sym, field.span));
                 }
                 self.push(
-                    out,
                     hir::StmtKind::Let {
                         locals: locals.clone(),
                         values: values.into(),

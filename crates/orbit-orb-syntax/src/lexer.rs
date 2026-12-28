@@ -866,22 +866,24 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// The body of an `f"..."` template, after the opening quote.
-    fn template(&mut self, start: usize) -> Result<Vec<TemplatePart>, Diagnostic> {
+    /// The body of an `f"..."` template, after the opening quote. Templates in its holes are
+    /// checked and skipped; the parser lexes them again with the hole.
+    fn template(&mut self, mut start: usize) -> Result<Vec<TemplatePart>, Diagnostic> {
         let mut parts = Vec::new();
+        // The holes around the text at `self.pos`, outermost first.
+        let mut around: Vec<OpenHole> = Vec::new();
         self.buf.clear();
         loop {
-            if self.quoted(start, true)? {
-                break;
-            }
-            match self.cur() {
-                Some(b'{') if self.at(1) == Some(b'{') => {
-                    self.buf.push(b'{');
+            let ended = self.quoted(start, true)?;
+            let mut hole = match self.cur() {
+                _ if ended => match around.pop() {
+                    Some(hole) => hole,
+                    None => break,
+                },
+                Some(c @ (b'{' | b'}')) if self.at(1) == Some(c) => {
+                    self.buf.push(c);
                     self.pos += 2;
-                }
-                Some(b'}') if self.at(1) == Some(b'}') => {
-                    self.buf.push(b'}');
-                    self.pos += 2;
+                    continue;
                 }
                 Some(b'}') => {
                     return Err(self.error_at(
@@ -891,15 +893,34 @@ impl<'a> Lexer<'a> {
                     ));
                 }
                 Some(b'{') => {
-                    if !self.buf.is_empty() {
+                    if around.is_empty() && !self.buf.is_empty() {
                         parts.push(TemplatePart::Text(std::mem::take(&mut self.buf)));
                     }
                     let open = self.pos;
                     self.pos += 1;
-                    parts.push(self.hole(open)?);
+                    OpenHole {
+                        template: start,
+                        open,
+                        expr_start: self.pos,
+                        depth: 0,
+                    }
                 }
                 _ => break,
+            };
+            self.buf.clear();
+            match self.hole(&mut hole)? {
+                InHole::Template(nested) => {
+                    around.push(hole);
+                    start = nested;
+                }
+                InHole::End(part) => {
+                    start = hole.template;
+                    if around.is_empty() {
+                        parts.push(part);
+                    }
+                }
             }
+            self.buf.clear();
         }
         if !self.buf.is_empty() {
             parts.push(TemplatePart::Text(std::mem::take(&mut self.buf)));
@@ -907,11 +928,14 @@ impl<'a> Lexer<'a> {
         Ok(parts)
     }
 
-    /// One `{expr}` or `{expr:spec}` hole, after the `{`. Brackets nest, and strings inside
-    /// the expression are skipped whole, so `{t[#{a: 1}.a]}` and `{m["}"]}` work.
-    fn hole(&mut self, open: usize) -> Result<TemplatePart, Diagnostic> {
-        let expr_start = self.pos;
-        let mut depth = 0u32;
+    /// The `{expr}` or `{expr:spec}` hole `hole`, up to its end or the next template in it.
+    /// Brackets nest, and strings inside the expression are skipped whole, so
+    /// `{t[#{a: 1}.a]}` and `{m["}"]}` work. Leaves the decoded bytes of strings in `self.buf`.
+    fn hole(&mut self, hole: &mut OpenHole) -> Result<InHole, Diagnostic> {
+        let OpenHole {
+            open, expr_start, ..
+        } = *hole;
+        let depth = &mut hole.depth;
         let unterminated = |lx: &Self| {
             lx.error_at(open, lx.pos, "unterminated `{` in template")
                 .at_eof()
@@ -920,26 +944,29 @@ impl<'a> Lexer<'a> {
             let Some(c) = self.cur() else {
                 return Err(unterminated(self));
             };
+            // Not the end of a name, which a literal's prefix could be mistaken for.
+            let starts_word =
+                |lx: &Self| lx.pos == expr_start || !is_ident_char(lx.src[lx.pos - 1]);
             match c {
                 b'(' | b'[' | b'{' => {
-                    depth += 1;
+                    *depth += 1;
                     self.pos += 1;
                 }
                 b')' | b']' => {
-                    depth = depth.saturating_sub(1);
+                    *depth = depth.saturating_sub(1);
                     self.pos += 1;
                 }
-                b'}' if depth > 0 => {
-                    depth -= 1;
+                b'}' if *depth > 0 => {
+                    *depth -= 1;
                     self.pos += 1;
                 }
                 b'}' => {
                     let expr = Span::new(expr_start as u32, self.pos as u32);
                     self.pos += 1;
-                    return Ok(TemplatePart::Hole { expr, spec: None });
+                    return Ok(InHole::End(TemplatePart::Hole { expr, spec: None }));
                 }
                 b':' if self.at(1) == Some(b':') => self.pos += 2,
-                b':' if depth == 0 => {
+                b':' if *depth == 0 => {
                     let expr = Span::new(expr_start as u32, self.pos as u32);
                     self.pos += 1;
                     let spec_start = self.pos;
@@ -957,57 +984,53 @@ impl<'a> Lexer<'a> {
                         span: Span::new(spec_start as u32, self.pos as u32),
                     };
                     self.pos += 1;
-                    return Ok(TemplatePart::Hole {
+                    return Ok(InHole::End(TemplatePart::Hole {
                         expr,
                         spec: Some(spec),
-                    });
+                    }));
                 }
-                b'b' if self.at(1) == Some(b'\'')
-                    && (self.pos == expr_start || !is_ident_char(self.src[self.pos - 1])) =>
-                {
-                    // A byte literal may hold a quote or a brace: `{b'"'}`, `{b'}'}`.
-                    let saved = std::mem::take(&mut self.buf);
-                    let result = self.byte_literal(self.pos);
-                    self.buf = saved;
-                    result?;
+                // A byte literal may hold a quote or a brace: `{b'"'}`, `{b'}'}`.
+                b'b' if self.at(1) == Some(b'\'') && starts_word(self) => {
+                    self.byte_literal(self.pos)?;
                 }
-                b'"' | b'r' | b'f' => {
-                    // Skip a nested string literal whole, using a throwaway decode.
-                    let saved = std::mem::take(&mut self.buf);
+                b'"' => {
                     let s = self.pos;
-                    let result = match c {
-                        b'"' => {
-                            self.pos += 1;
-                            self.quoted(s, false).map(|_| ())
-                        }
-                        b'r' if (self.at(1) == Some(b'"')
-                            || (self.at(1) == Some(b'#')
-                                && matches!(self.at(2), Some(b'"' | b'#'))))
-                            && (s == expr_start || !is_ident_char(self.src[s - 1])) =>
-                        {
-                            self.raw_string(s)
-                        }
-                        b'f' if self.at(1) == Some(b'"')
-                            && (s == expr_start || !is_ident_char(self.src[s - 1])) =>
-                        {
-                            self.pos += 2;
-                            let inner_buf = std::mem::take(&mut self.buf);
-                            let r = self.template(s).map(|_| ());
-                            self.buf = inner_buf;
-                            r
-                        }
-                        _ => {
-                            self.pos += 1;
-                            Ok(())
-                        }
-                    };
-                    self.buf = saved;
-                    result?;
+                    self.pos += 1;
+                    self.quoted(s, false)?;
+                }
+                b'r' if (self.at(1) == Some(b'"')
+                    || (self.at(1) == Some(b'#') && matches!(self.at(2), Some(b'"' | b'#'))))
+                    && starts_word(self) =>
+                {
+                    self.raw_string(self.pos)?;
+                }
+                b'f' if self.at(1) == Some(b'"') && starts_word(self) => {
+                    let nested = self.pos;
+                    self.pos += 2;
+                    return Ok(InHole::Template(nested));
                 }
                 _ => self.pos += 1,
             }
         }
     }
+}
+
+/// A template hole being skipped over by [`Lexer::template`].
+struct OpenHole {
+    /// Where the hole's template starts.
+    template: usize,
+    /// The hole's `{`.
+    open: usize,
+    expr_start: usize,
+    /// Brackets open inside the hole.
+    depth: u32,
+}
+
+/// What [`Lexer::hole`] stopped at.
+enum InHole {
+    /// A template inside the hole, which starts here; the text after its quote is next.
+    Template(usize),
+    End(TemplatePart),
 }
 
 /// Length of the UTF-8 sequence starting `bytes` (1 for invalid or empty input).

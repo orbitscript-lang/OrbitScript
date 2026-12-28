@@ -13,6 +13,10 @@ use orbit_orb_syntax::ast::Ast;
 use orbit_orb_syntax::{ParseOptions, parse_with};
 use print::Printer;
 
+/// How deeply a module's code may nest. The printer recurses over it, unlike the compiler, and has
+/// to fit a 2 MiB thread stack in debug builds too.
+const MAX_DEPTH: u32 = 200;
+
 /// Why a module wasn't formatted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error {
@@ -81,6 +85,7 @@ pub fn format_range(src: &[u8], range: Span, options: Options) -> Result<Option<
 
 fn parse(src: &[u8], options: Options) -> Result<Ast, Error> {
     let opts = ParseOptions {
+        max_depth: MAX_DEPTH,
         type_trees: true,
         keep_trivia: true,
         stub: options.stub,
