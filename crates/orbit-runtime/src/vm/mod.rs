@@ -329,8 +329,8 @@ pub(crate) struct Stack {
     pub(crate) dirty_to: usize,
 }
 
-/// A cheap hasher for the runtime's maps keyed by native names and ids:
-/// keys come from the host, not from scripts, and creating a native
+/// A cheap hasher for the runtime's maps keyed by native names, ids and
+/// heap handles: scripts can't choose those keys, and creating a native
 /// closure (each `coroutine.wrap`) looks them up, where SipHash shows.
 pub(crate) type CheapHash = std::hash::BuildHasherDefault<CheapHasher>;
 

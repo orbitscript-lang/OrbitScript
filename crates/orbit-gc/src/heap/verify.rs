@@ -19,9 +19,10 @@
 
 use super::{Heap, Verify};
 use crate::arena::AnyGc;
-use crate::trace::{COLOR, FREE, KindMeta, Marker, Roots, Space, WHITE};
+use crate::trace::{COLOR, FREE, KindMeta, Marker, Roots, SlotHasher, Space, WHITE};
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::hash::BuildHasherDefault;
 
 /// How the walk reached an object, in [`Check::reached`]: not yet, from a
 /// root, or from another object (its kind and slot packed, plus one).
@@ -36,6 +37,9 @@ fn unpack(from: u64) -> (u8, u32) {
     let v = from - 1;
     ((v >> 32) as u8, v as u32)
 }
+
+/// Ephemeron values by the key they wait for, each with what holds it.
+type Waiting = HashMap<(u8, u32), Vec<(AnyGc, u64)>, BuildHasherDefault<SlotHasher>>;
 
 /// The verifier's state, kept in [`Marks`](crate::trace::Marks) so the
 /// [`Marker`] the `Trace` code calls reports to it while a walk is on.
@@ -54,7 +58,7 @@ pub(crate) struct Check {
     released: Vec<(AnyGc, u64)>,
     /// Ephemeron values whose key the walk has not reached yet, by key,
     /// each with the object that holds the entry.
-    waiting: HashMap<(u8, u32), Vec<(AnyGc, u64)>>,
+    waiting: Waiting,
     /// The object being traced, as in `reached`, or [`ROOT`].
     from: u64,
     /// What kind of collection is being checked, for the report.
