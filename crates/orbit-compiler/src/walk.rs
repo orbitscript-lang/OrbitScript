@@ -33,6 +33,9 @@ pub(crate) struct Step(());
 pub(crate) enum Task<'a> {
     /// Evaluates a compound expression into a register.
     Expr(ExprId, u8),
+    /// Evaluates a call or `...` at the top of the stack into a register and those after it,
+    /// giving this many values (all of them for `MULTI`).
+    Multi(ExprId, u8, u8),
     /// Jumps to a label if an expression is truthy (or falsy).
     Cond(ExprId, bool, Label),
     /// The statements of a block from this one on.
@@ -54,6 +57,7 @@ impl<'a> FuncState<'a> {
         while let Some(task) = self.tasks.pop() {
             let Step(()) = match task {
                 Task::Expr(e, dst) => self.compound_to(e, dst)?,
+                Task::Multi(e, base, nresults) => self.multi(e, base, nresults)?,
                 Task::Cond(e, jump_if, target) => self.cond(e, jump_if, target)?,
                 Task::Stmts(b, i) => self.stmts(b, i)?,
                 Task::Free(mark) => {

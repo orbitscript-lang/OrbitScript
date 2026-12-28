@@ -231,40 +231,48 @@ fn capture_for(
     local: LocalId,
 ) -> Result<CaptureId, AnalysisError> {
     let err = |message: String| AnalysisError { func: g, message };
-    if owner.index() >= chunk.functions.len() {
-        return Err(err(format!(
-            "Outer names function {} which doesn't exist",
-            owner.0
-        )));
+    // The functions from `g` out to the one directly inside `owner`.
+    let mut chain = vec![g];
+    let mut inner = g;
+    loop {
+        match chunk.functions[inner.index()].parent {
+            Some(parent) if parent == owner => break,
+            Some(parent) => {
+                chain.push(parent);
+                inner = parent;
+            }
+            None => {
+                return Err(err(format!(
+                    "Outer names function {} which doesn't enclose it",
+                    owner.0
+                )));
+            }
+        }
     }
-    let Some(parent) = chunk.functions[g.index()].parent else {
-        return Err(err(format!(
-            "Outer names function {} which doesn't enclose it",
-            owner.0
-        )));
-    };
-    let from = if parent == owner {
-        let locals = &chunk.functions[owner.index()].locals;
-        if local.index() >= locals.len() {
+    let name = match chunk.functions[owner.index()].locals.get(local.index()) {
+        Some(l) => l.name,
+        None => {
             return Err(err(format!(
                 "Outer names local {} of function {} which doesn't exist",
                 local.0, owner.0
             )));
         }
-        CaptureFrom::ParentLocal(local)
-    } else {
-        CaptureFrom::ParentCapture(capture_for(chunk, parent, owner, local)?)
     };
-    let name = match chunk.functions[owner.index()].locals[local.index()].name {
-        Some(name) => name,
-        None => chunk.strings.intern(b"?"),
-    };
-    let f = &mut chunk.functions[g.index()];
-    if let Some(i) = f.captures.iter().position(|c| c.from == from) {
-        return Ok(CaptureId::from_index(i));
+    let name = name.unwrap_or_else(|| chunk.strings.intern(b"?"));
+    // From the outermost in, each function captures from the one around it.
+    let mut from = CaptureFrom::ParentLocal(local);
+    let mut cap = CaptureId(0);
+    for f in chain.into_iter().rev() {
+        let captures = &mut chunk.functions[f.index()].captures;
+        let i = captures.iter().position(|c| c.from == from);
+        let i = i.unwrap_or_else(|| {
+            captures.push(Capture { name, from });
+            captures.len() - 1
+        });
+        cap = CaptureId::from_index(i);
+        from = CaptureFrom::ParentCapture(cap);
     }
-    f.captures.push(Capture { name, from });
-    Ok(CaptureId::from_index(f.captures.len() - 1))
+    Ok(cap)
 }
 
 /// When a function's vararg table isn't captured and every use of it is `t[k]` read, rewrites

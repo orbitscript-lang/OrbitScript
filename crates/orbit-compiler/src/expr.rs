@@ -664,7 +664,7 @@ impl<'a> FuncState<'a> {
                         });
                         c.finish(None)
                     });
-                    return self.multi(v, r, MULTI);
+                    return self.start(Task::Multi(v, r, MULTI));
                 }
                 TableEntry::Positional(v) => {
                     let r = self.alloc()?;
@@ -917,7 +917,7 @@ impl<'a> FuncState<'a> {
                 self.tasks.push(Task::Free(self.free));
                 let r = self.alloc()?;
                 if multi {
-                    self.multi(item, r, 0)
+                    self.start(Task::Multi(item, r, 0))
                 } else {
                     self.last_to(item, r)
                 }
@@ -933,7 +933,7 @@ impl<'a> FuncState<'a> {
                     c.last_count = Some(n);
                     c.done()
                 });
-                self.multi(item, r, count)
+                self.start(Task::Multi(item, r, count))
             }
             Want::All if multi && i + 1 == list.len() => {
                 let r = self.alloc()?;
@@ -941,7 +941,7 @@ impl<'a> FuncState<'a> {
                     c.last_count = None;
                     c.done()
                 });
-                self.multi(item, r, MULTI)
+                self.start(Task::Multi(item, r, MULTI))
             }
             _ => {
                 let r = self.alloc()?;
