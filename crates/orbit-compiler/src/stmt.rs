@@ -43,6 +43,9 @@ struct Assign<'a> {
     srcs: Vec<Option<u8>>,
 }
 
+/// What a statement does with the targets it assigns to.
+type WithTargets<'a> = Box<dyn FnOnce(&mut FuncState<'a>, Vec<Target>) -> Result<Step> + 'a>;
+
 impl<'a> FuncState<'a> {
     /// Compiles a block in its own scope.
     fn block(
@@ -344,7 +347,7 @@ impl<'a> FuncState<'a> {
         self.targets(
             places,
             Vec::with_capacity(places.len()),
-            move |c, targets| {
+            Box::new(move |c: &mut Self, targets| {
                 if values.len() == places.len() {
                     return c.assign_values(
                         Assign {
@@ -366,7 +369,7 @@ impl<'a> FuncState<'a> {
                     }
                     c.end_assign()
                 })
-            },
+            }),
         )
     }
 
@@ -375,13 +378,10 @@ impl<'a> FuncState<'a> {
         &mut self,
         places: &'a [Place],
         mut targets: Vec<Target>,
-        then: impl FnOnce(&mut Self, Vec<Target>) -> Result<Step> + 'a,
+        then: WithTargets<'a>,
     ) -> Result<Step> {
         while let Some(&place) = places.get(targets.len()) {
             if let Place::Index { .. } = place {
-                // Through a box, for this function not to call itself with ever new types.
-                let then: Box<dyn FnOnce(&mut Self, Vec<Target>) -> Result<Step> + 'a> =
-                    Box::new(then);
                 self.then(move |c| {
                     c.target(place, move |c, target| {
                         targets.push(target);
@@ -469,7 +469,7 @@ impl<'a> FuncState<'a> {
         self.targets(
             places,
             Vec::with_capacity(places.len()),
-            move |c, targets| {
+            Box::new(move |c: &mut Self, targets| {
                 let first = c.free;
                 c.expr_list(values, Want::Exact(places.len()), move |c, _| {
                     let check = c.alloc()?;
@@ -480,7 +480,7 @@ impl<'a> FuncState<'a> {
                     }
                     c.done()
                 })
-            },
+            }),
         )
     }
 

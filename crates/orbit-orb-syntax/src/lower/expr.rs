@@ -83,6 +83,9 @@ pub(super) fn bin_op(op: ast::BinOp) -> hir::BinOp {
     }
 }
 
+/// What an expression does with its lowered operands.
+type WithParts<'a, M> = Box<dyn FnOnce(&mut Lowerer<'a, M>, Vec<ExprId>) -> LResult<Step> + 'a>;
+
 impl<'a, M: Mode<'a>> Lowerer<'a, M> {
     /// Lowers operands in order and gives them to `then`. When an operand hoists statements, the
     /// operands before it that a statement could change are first saved in temporaries, so they
@@ -92,36 +95,54 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
         parts: Vec<Part<'a>>,
         then: impl FnOnce(&mut Self, Vec<ExprId>) -> LResult<Step> + 'a,
     ) -> LResult<Step> {
-        let ids = Vec::with_capacity(parts.len());
-        self.more_parts(parts.into_iter(), ids, then)
+        let mut ids = Vec::with_capacity(parts.len());
+        let mut parts = parts.into_iter();
+        match self.leading_leaves(&mut parts, &mut ids)? {
+            Some(part) => self.compound_part(part, parts, ids, Box::new(then)),
+            None => then(self, ids),
+        }
     }
 
-    /// [`Self::parts`] with the operands before `parts` lowered to `ids`.
-    fn more_parts(
+    /// Lowers operands from `parts` on to `ids`, up to the first that isn't a leaf, which it
+    /// gives.
+    fn leading_leaves(
         &mut self,
+        parts: &mut std::vec::IntoIter<Part<'a>>,
+        ids: &mut Vec<ExprId>,
+    ) -> LResult<Option<Part<'a>>> {
+        for part in parts {
+            ids.push(match part {
+                Part::Name(name) => self.name_expr(name)?,
+                Part::Expr(e) | Part::Item(e, _) if is_leaf(e) => self.leaf(e)?,
+                Part::Expr(_) | Part::Item(..) => return Ok(Some(part)),
+            });
+        }
+        Ok(None)
+    }
+
+    /// [`Self::parts`] from `part`, which isn't a leaf, on, with the operands before it lowered
+    /// to `ids`.
+    fn compound_part(
+        &mut self,
+        part: Part<'a>,
         mut parts: std::vec::IntoIter<Part<'a>>,
         mut ids: Vec<ExprId>,
-        then: impl FnOnce(&mut Self, Vec<ExprId>) -> LResult<Step> + 'a,
+        then: WithParts<'a, M>,
     ) -> LResult<Step> {
-        while let Some(part) = parts.next() {
-            match part {
-                Part::Name(name) => ids.push(self.name_expr(name)?),
-                Part::Expr(e) | Part::Item(e, _) if is_leaf(e) => ids.push(self.leaf(e)?),
-                Part::Expr(e) | Part::Item(e, _) => {
-                    let mark = self.out.len();
-                    self.then(move |lx| {
-                        lx.spill(&mut ids, mark);
-                        ids.push(lx.given);
-                        lx.more_parts(parts, ids, then)
-                    });
-                    return match part {
-                        Part::Item(e, last) => self.item_value(e, last),
-                        _ => self.start(Task::Expr(e)),
-                    };
-                }
+        let mark = self.out.len();
+        self.then(move |lx| {
+            lx.spill(&mut ids, mark);
+            ids.push(lx.given);
+            match lx.leading_leaves(&mut parts, &mut ids)? {
+                Some(part) => lx.compound_part(part, parts, ids, then),
+                None => then(lx, ids),
             }
+        });
+        match part {
+            Part::Name(_) => unreachable!("a name is a leaf"),
+            Part::Expr(e) => self.start(Task::Expr(e)),
+            Part::Item(e, last) => self.item_value(e, last),
         }
-        then(self, ids)
     }
 
     /// Saves the operands `ids` in temporaries before the statements from `mark` on, if there
