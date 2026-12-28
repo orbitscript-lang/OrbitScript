@@ -4,8 +4,7 @@
 //! starts as `{n1, 0xff, n2, 0}` and the first 16 outputs are discarded
 //! (see docs/design/stdlib-string-table-math.md for how this was found).
 
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
+use std::hash::Hasher;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone)]
@@ -21,6 +20,27 @@ impl Default for Xoshiro {
     }
 }
 
+/// A hasher no two calls give alike: std's, with its random keys.
+#[cfg(not(target_os = "uefi"))]
+fn keyed_hasher() -> impl Hasher {
+    use std::hash::BuildHasher;
+    std::collections::hash_map::RandomState::new().build_hasher()
+}
+
+/// A hasher no two calls give alike. std gets its random keys from the
+/// firmware on UEFI, and panics where that has none to give, so this counts
+/// the calls instead: with the clock, sequences that differ between
+/// isolates and runs, but that can be guessed. A host that needs better
+/// calls `math.randomseed` with numbers of its own.
+#[cfg(target_os = "uefi")]
+fn keyed_hasher() -> impl Hasher {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    h.write_u64(CALLS.fetch_add(1, Ordering::Relaxed));
+    h
+}
+
 impl Xoshiro {
     pub(crate) fn seeded(n1: u64, n2: u64) -> Self {
         let mut r = Xoshiro {
@@ -32,14 +52,14 @@ impl Xoshiro {
         r
     }
 
-    /// A generator seeded from the clock and the process's hash keys, plus
+    /// A generator seeded from the clock and [`keyed_hasher`], plus
     /// the two seeds used (so `randomseed(n1, n2)` can repeat it).
     pub(crate) fn from_entropy() -> (Self, u64, u64) {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos() as u64);
         let mix = |salt: u64| {
-            let mut h = RandomState::new().build_hasher();
+            let mut h = keyed_hasher();
             h.write_u64(nanos);
             h.write_u64(salt);
             h.finish()

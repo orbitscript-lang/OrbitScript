@@ -39,6 +39,9 @@ name: CI
 #   (tests/coverage/README.md). It also shows the whole project's coverage
 #   in the run's summary, per crate and file, and uploads an HTML report
 #   (`coverage-report`); that part checks nothing.
+# - `uefi`: the `orbit` and `orbit-std` crates for the two UEFI targets
+#   (ADR-17), and a program that embeds them booted in QEMU on each
+#   (tests/uefi/README.md).
 # - Steps several jobs share live in .github/actions: `setup-rust` (the
 #   toolchain and the build cache) and `reference-lua` (the reference
 #   interpreter and what the suite needs from the runner).
@@ -287,6 +290,45 @@ jobs:
         run: >
           cargo testkit conformance --lua 5.5 --interp target/slim/bin/orbit
           --expect tests/lua-5.5/expected-orbit.txt
+
+  uefi:
+    name: UEFI build and boot test
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # What a UEFI program can turn on (docs/uefi.md).
+      UEFI: --locked -p orbit -p orbit-std --no-default-features --features orbit/debug,orbit/locale,orbit/debugger,json
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: uefi
+      - run: rustup target add x86_64-unknown-uefi aarch64-unknown-uefi
+      - name: Clippy for both targets
+        run: |
+          cargo clippy $UEFI --target x86_64-unknown-uefi -- -D warnings
+          cargo clippy $UEFI --target aarch64-unknown-uefi -- -D warnings
+      - name: MSRV check
+        if: success() || failure()
+        run: |
+          msrv=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
+          rustup toolchain install "$msrv" --profile minimal --target x86_64-unknown-uefi
+          cargo +"$msrv" check $UEFI --target x86_64-unknown-uefi --target-dir target/msrv
+      - name: Install QEMU and the firmware
+        if: success() || failure()
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf qemu-system-arm qemu-efi-aarch64
+      - name: Lint the test program
+        if: success() || failure()
+        working-directory: tests/uefi
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --locked --target x86_64-unknown-uefi -- -D warnings
+      - name: Boot the test program
+        if: success() || failure()
+        run: tests/uefi/run.sh
 
   gc-verify:
     name: Suites under GC stress mode and the heap verifier, and with checked handles

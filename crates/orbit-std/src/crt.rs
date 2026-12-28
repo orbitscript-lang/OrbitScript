@@ -61,6 +61,13 @@ pub(crate) fn errno(e: &io::Error) -> Option<i32> {
         }
         e.raw_os_error().map(|code| windows_errno(code, e.kind()))
     }
+    // UEFI has no C library and so no `errno`. Its errors are status codes
+    // of its own, which std describes ([`crate::os_error_text`]).
+    #[cfg(target_os = "uefi")]
+    {
+        let _ = e;
+        None
+    }
 }
 
 /// The C runtime's `errno` for a Win32 error. The C runtime keeps its own
@@ -117,6 +124,12 @@ pub(crate) fn errno_text(errno: i32) -> String {
         return format!("Unknown error {errno}");
     }
     String::from_utf8_lossy(&buf[..len]).into_owned()
+}
+
+/// There is no `errno` on UEFI ([`errno`]), so nothing asks for its text.
+#[cfg(target_os = "uefi")]
+pub(crate) fn errno_text(errno: i32) -> String {
+    format!("Unknown error {errno}")
 }
 
 /// The C runtime's text for an `errno`.

@@ -8,6 +8,7 @@
 | `diff/compat/` | Lua 5.5 feature programs for the compatibility plan, diffed like `diff/` | `cargo testkit diff --corpus tests/diff/compat` |
 | `../examples/` | Example programs with expected output; Lua twins also run under `lua5.5` | `cargo testkit examples` (and `cargo test -p orbit-cli --test examples`) |
 | `capi/` | C programs on the Lua C API, whose output must match the reference liblua's | `cargo testkit capi` |
+| [`uefi/`](uefi/README.md) | A UEFI program that embeds OrbitScript, booted in QEMU (ADR-17) | `tests/uefi/run.sh` |
 
 `cargo testkit fuzz-syntax` compiles seeded mutants of the suite and the corpora with both interpreters and compares the compile errors. It fails only on mismatches missing from [`fuzz/syntax-mismatches.txt`](fuzz/syntax-mismatches.txt); refresh that list with `--update-expected` when a change fixes some.
 

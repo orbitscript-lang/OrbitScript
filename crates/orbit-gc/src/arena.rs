@@ -175,11 +175,12 @@ impl<T, const SLOTS: usize> Default for Arena<T, SLOTS> {
 impl<T, const SLOTS: usize> Arena<T, SLOTS> {
     /// An arena with address space reserved for `initial` objects (fewer
     /// when address space is limited), which [`Arena::grow_reservation`] can enlarge
-    /// up to `max`. Both are at least one page.
+    /// up to `max`. `initial` is at least two pages, so that the heap can grow
+    /// the arena when it opens the second, and `max` at least one.
     #[doc(hidden)]
     pub fn with_capacity(initial: usize, max: usize) -> Self {
         Arena {
-            slots: VmBuffer::growable(initial.max(SLOTS), max.clamp(SLOTS, MAX_OBJECTS)),
+            slots: VmBuffer::growable(initial.max(2 * SLOTS), max.clamp(SLOTS, MAX_OBJECTS)),
             live: Vec::new(),
             gens: Gens::default(),
         }

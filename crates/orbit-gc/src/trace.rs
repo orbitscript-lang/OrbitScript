@@ -256,7 +256,7 @@ pub(crate) struct KindMeta {
 }
 
 /// The share of an arena's slots kept back for handling running out: past
-/// `capacity - capacity / SLOT_RESERVE` live objects the heap reports
+/// `capacity - KindMeta::kept_back()` live objects the heap reports
 /// [`Heap::over_limit`](crate::Heap::over_limit), and past half of what is
 /// left, [`Heap::slots_exhausted`](crate::Heap::slots_exhausted).
 pub(crate) const SLOT_RESERVE: usize = 16;
@@ -288,14 +288,24 @@ impl KindMeta {
         1 << self.shift
     }
 
+    /// The slots kept back for handling running out: a sixteenth, but at
+    /// least a page. The heap checks how many are left, and grows the arena,
+    /// only when it opens a page, so in an arena of under sixteen pages it
+    /// has to notice while the last page is still free. (An arena of one
+    /// page has no better moment than halfway.)
+    fn kept_back(&self) -> usize {
+        let page = (self.page_slots() as usize).min(self.capacity / 2);
+        (self.capacity / SLOT_RESERVE).max(page)
+    }
+
     /// Live objects past which the heap is short of slots of this kind.
     pub(crate) fn low_mark(&self) -> usize {
-        self.capacity - self.capacity / SLOT_RESERVE
+        self.capacity - self.kept_back()
     }
 
     /// Live objects past which the reserve is half used.
     pub(crate) fn exhausted_mark(&self) -> usize {
-        self.capacity - self.capacity / SLOT_RESERVE / 2
+        self.capacity - self.kept_back() / 2
     }
 
     /// Pick a slot for a new object in the current page. Returns its index,

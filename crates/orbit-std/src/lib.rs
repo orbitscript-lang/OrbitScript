@@ -16,6 +16,14 @@
 //! C modules (`package.cpath`'s searchers, `package.loadlib`) come from
 //! `orbit-capi`, which builds on this crate.
 
+// The two libraries are the C library's files, processes and clock, which
+// UEFI doesn't have. Said here once, rather than by hundreds of errors.
+#[cfg(all(target_os = "uefi", any(feature = "io", feature = "os")))]
+compile_error!(
+    "orbit-std's `io` and `os` libraries need a C library, which UEFI doesn't have: \
+     depend on orbit-std with `default-features = false`"
+);
+
 mod base;
 mod crt;
 #[cfg(feature = "os")]

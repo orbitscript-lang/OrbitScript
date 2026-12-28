@@ -1,0 +1,28 @@
+// The program's configuration: what to boot, decided on the machine's facts.
+
+struct Entry { title, path, options }
+
+// The machine's facts, and the host's function that logs a line.
+extern machine, log;
+
+fn console_options(arch) {
+    match arch {
+        "aarch64" => ["console=ttyAMA0"],
+        "x86_64" => ["console=ttyS0", "nomodeset"],
+        _ => [],
+    }
+}
+
+pub fn choose() {
+    let options = console_options(machine.arch);
+    if machine.memory_mib < 512 {
+        log(f"only {machine.memory_mib} MiB: leaving out the splash screen");
+    } else {
+        options.push("splash");
+    }
+    Entry {
+        title: f"Linux on {machine.vendor}",
+        path: "\\EFI\\linux\\vmlinuz.efi",
+        options,
+    }
+}
