@@ -1,11 +1,9 @@
 //! Deeply nested chunks give a chunk or a "too many syntax levels" error, never a stack
-//! overflow. Parsing, lowering and compiling all recurse, so the parser's depth limit only
-//! protects the stack if every pass fits within it: 200 levels must fit a 2 MiB thread stack
-//! (Rust's default for spawned threads) on every platform, in debug builds too, whose frames
-//! are much larger than release ones.
+//! overflow, whether or not the limit of 200 levels is on.
 
-use orbit_lua_syntax::{ParseOptions, to_hir};
+use orbit_lua_syntax::{ParseOptions, parse_with, to_hir};
 
+/// Rust's default for spawned threads.
 const STACK: usize = 2 << 20;
 
 /// A name, and the program nesting one construct `n` deep.
@@ -114,6 +112,35 @@ fn nesting_at_the_limit_fits_a_2_mib_stack() {
                     }
                 }
                 assert!(ok >= 40, "{shape}: only {ok} levels accepted");
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// Without the limit, nesting is bounded by memory: parsing, lowering and dropping a tree keep
+/// their pending work on the heap, so a small stack is enough.
+#[test]
+fn nesting_needs_no_stack() {
+    const LEVELS: usize = 5_000;
+    let options = ParseOptions {
+        max_depth: u32::MAX,
+        ..ParseOptions::default()
+    };
+    std::thread::Builder::new()
+        .stack_size(128 << 10)
+        .spawn(move || {
+            for (shape, nest) in SHAPES {
+                let src = nest(LEVELS);
+                if let Err(d) = to_hir("test", src.as_bytes(), &options) {
+                    // More locals than a function may have.
+                    let e = d.to_message("test");
+                    assert!(e.contains("too many local"), "{shape}: {e}");
+                }
+                // Cut off in the middle, so what is parsed so far is dropped.
+                let half = &src.as_bytes()[..src.len() / 2];
+                assert!(parse_with("test", half, &options).is_err(), "{shape}");
             }
         })
         .unwrap()
