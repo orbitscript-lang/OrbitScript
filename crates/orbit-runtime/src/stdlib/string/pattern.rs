@@ -8,7 +8,7 @@ use crate::locale::{CharTables, class};
 /// Most captures one pattern may have.
 pub(crate) const MAX_CAPTURES: usize = 32;
 
-/// Deepest nesting of matcher calls before `pattern too complex`; the
+/// How many choices a match may leave open before `pattern too complex`; the
 /// reference accepts `string.rep("a?", 199)` and rejects 200.
 const MAX_DEPTH: usize = 200;
 
@@ -101,6 +101,9 @@ pub(crate) enum Capture {
 pub(crate) struct Captures {
     level: usize,
     caps: [(usize, Extent); MAX_CAPTURES],
+    /// During a match, what to try when it fails from here on, innermost last. Each item of the
+    /// pattern adds at most one, so there are never more than the pattern has bytes.
+    choices: Vec<Choice>,
 }
 
 impl Default for Captures {
@@ -114,6 +117,7 @@ impl Captures {
         Captures {
             level: 0,
             caps: [(0, Extent::Open); MAX_CAPTURES],
+            choices: Vec::new(),
         }
     }
 
@@ -181,9 +185,28 @@ pub(crate) struct Matcher<'a, 'c> {
     pat: &'a [u8],
     /// The locale's character classes.
     chars: &'a CharTables,
-    depth: usize,
     caps: &'c mut Captures,
 }
+
+/// What a match goes back to, or undoes, when the rest of the pattern doesn't match.
+#[derive(Debug, Clone)]
+enum Choice {
+    /// `x?` matched an `x`: go on at `p` from `s` without it.
+    Skip { s: usize, p: usize },
+    /// `x*` or `x+` took the bytes up to `s`: go on at `p` from one that is
+    /// closer to `from`.
+    Fewer { from: usize, s: usize, p: usize },
+    /// `x-`, with `x` at `item` in the pattern, took the bytes up to `s`: take one more, then go
+    /// on at `p`.
+    More { s: usize, p: usize, item: usize },
+    /// A capture was opened.
+    Opened,
+    /// Capture `i` was closed.
+    Closed(usize),
+}
+
+/// Where a match goes on: at byte `s` of the subject and `p` of the pattern.
+type At = (usize, usize);
 
 impl<'a, 'c> Matcher<'a, 'c> {
     pub(crate) fn new(
@@ -196,7 +219,6 @@ impl<'a, 'c> Matcher<'a, 'c> {
             src,
             pat,
             chars,
-            depth: 0,
             caps,
         }
     }
@@ -204,9 +226,18 @@ impl<'a, 'c> Matcher<'a, 'c> {
     /// Try to match the pattern from byte `p` of the pattern at byte `s` of
     /// the subject. Returns where the match ends.
     pub(crate) fn match_at(&mut self, s: usize, p: usize) -> Res<Option<usize>> {
-        self.depth = 0;
+        self.caps.choices.clear();
         self.caps.level = 0;
-        self.go(s, p)
+        let mut at = (s, p);
+        loop {
+            if let Some(end) = self.advance(at.0, at.1)? {
+                return Ok(Some(end));
+            }
+            match self.back_up() {
+                Some(earlier) => at = earlier,
+                None => return Ok(None),
+            }
+        }
     }
 
     /// The first match of the pattern from byte `p` starting at or after
@@ -264,17 +295,23 @@ impl<'a, 'c> Matcher<'a, 'c> {
         }
     }
 
-    fn go(&mut self, s: usize, p: usize) -> Res<Option<usize>> {
-        self.depth += 1;
-        if self.depth > MAX_DEPTH {
+    #[inline]
+    fn choose(&mut self, choice: Choice) -> Res<()> {
+        // The reference counts the match itself too.
+        if self.caps.choices.len() + 1 >= MAX_DEPTH {
             return Err(PatternError::TooComplex);
         }
-        let r = self.step(s, p);
-        self.depth -= 1;
-        r
+        if self.caps.choices.capacity() == 0 {
+            // Enough for most patterns.
+            self.caps.choices.reserve(16);
+        }
+        self.caps.choices.push(choice);
+        Ok(())
     }
 
-    fn step(&mut self, mut s: usize, mut p: usize) -> Res<Option<usize>> {
+    /// Match the pattern from `p` on at `s`, taking the first choice everywhere. Returns where
+    /// the match ends, or `None` when it fails.
+    fn advance(&mut self, mut s: usize, mut p: usize) -> Res<Option<usize>> {
         let pat = self.pat;
         loop {
             let Some(&c) = pat.get(p) else {
@@ -282,13 +319,16 @@ impl<'a, 'c> Matcher<'a, 'c> {
             };
             match c {
                 b'(' => {
-                    return if pat.get(p + 1) == Some(&b')') {
-                        self.open_capture(s, p + 2, Extent::Position)
-                    } else {
-                        self.open_capture(s, p + 1, Extent::Open)
-                    };
+                    let position = pat.get(p + 1) == Some(&b')');
+                    self.open_capture(s, position)?;
+                    p += if position { 2 } else { 1 };
+                    continue;
                 }
-                b')' => return self.close_capture(s, p + 1),
+                b')' => {
+                    self.close_capture(s)?;
+                    p += 1;
+                    continue;
+                }
                 b'$' if p + 1 == pat.len() => {
                     return Ok((s == self.src.len()).then_some(s));
                 }
@@ -331,22 +371,37 @@ impl<'a, 'c> Matcher<'a, 'c> {
             let here = s < self.src.len() && self.single(self.src[s], p, end);
             match pat.get(end) {
                 Some(b'?') => {
-                    if here {
-                        if let Some(e) = self.go(s + 1, end + 1)? {
-                            return Ok(Some(e));
-                        }
-                    }
                     p = end + 1;
+                    if here {
+                        self.choose(Choice::Skip { s, p })?;
+                        s += 1;
+                    }
                 }
-                Some(b'+') => {
-                    return if here {
-                        self.greedy(s + 1, p, end)
-                    } else {
-                        Ok(None)
+                Some(b'+') if !here => return Ok(None),
+                Some(&c @ (b'+' | b'*')) => {
+                    let from = s + usize::from(c == b'+');
+                    let run_end = from + self.run(from, self.item(p, end));
+                    p = end + 1;
+                    let next = self.must_match(p);
+                    let Some(at) = self.last_match(from, run_end, next) else {
+                        return Ok(None);
                     };
+                    s = at;
+                    if p == pat.len() {
+                        return Ok(Some(s));
+                    }
+                    self.choose(Choice::Fewer { from, s, p })?;
                 }
-                Some(b'*') => return self.greedy(s, p, end),
-                Some(b'-') => return self.lazy(s, p, end),
+                Some(b'-') => {
+                    let (item, x) = (p, self.item(p, end));
+                    p = end + 1;
+                    let next = self.must_match(p);
+                    let Some(at) = self.first_match(s, x, next) else {
+                        return Ok(None);
+                    };
+                    s = at;
+                    self.choose(Choice::More { s, p, item })?;
+                }
                 _ => {
                     if !here {
                         return Ok(None);
@@ -395,84 +450,101 @@ impl<'a, 'c> Matcher<'a, 'c> {
         }
     }
 
-    /// [`Matcher::must_match`] for the item a `go` call from here would
-    /// start with, only when that call can't fail for depth, so skipping it
-    /// changes nothing.
-    fn must_match_next(&self, p: usize) -> Option<Item> {
-        if self.depth >= MAX_DEPTH {
-            return None;
+    /// Undo what was matched since the innermost choice that has something left to try, and
+    /// return where that goes on.
+    fn back_up(&mut self) -> Option<At> {
+        while let Some(choice) = self.caps.choices.last_mut() {
+            match *choice {
+                Choice::Skip { s, p } => {
+                    self.caps.choices.pop();
+                    return Some((s, p));
+                }
+                Choice::Fewer { from, s, p } => {
+                    let next = self.must_match(p);
+                    let fewer = s.checked_sub(1).filter(|&s| s >= from);
+                    if let Some(at) = fewer.and_then(|to| self.last_match(from, to, next)) {
+                        if let Some(Choice::Fewer { s, .. }) = self.caps.choices.last_mut() {
+                            *s = at;
+                        }
+                        return Some((at, p));
+                    }
+                }
+                Choice::More { s, p, item } => {
+                    let next = self.must_match(p);
+                    let item = self.item(item, p - 1);
+                    if self.src.get(s).is_some_and(|&c| self.matches(item, c)) {
+                        if let Some(at) = self.first_match(s + 1, item, next) {
+                            if let Some(Choice::More { s, .. }) = self.caps.choices.last_mut() {
+                                *s = at;
+                            }
+                            return Some((at, p));
+                        }
+                    }
+                }
+                Choice::Opened => self.caps.level -= 1,
+                Choice::Closed(i) => self.caps.caps[i].1 = Extent::Open,
+            }
+            self.caps.choices.pop();
         }
-        self.must_match(p)
+        None
     }
 
-    /// `x*` from `s`: take the longest run, then give back one at a time.
-    fn greedy(&mut self, s: usize, p: usize, end: usize) -> Res<Option<usize>> {
-        let src = self.src;
-        let rest = &src[s..];
-        let run = match self.item(p, end) {
-            Item::Any => rest.len(),
-            Item::Lit(l) => rest.iter().position(|&c| c != l).unwrap_or(rest.len()),
-            Item::Class { mask, neg } => rest
-                .iter()
-                .position(|&c| self.chars.is(c, mask) == neg)
-                .unwrap_or(rest.len()),
-            Item::Set { p, close } => rest
-                .iter()
-                .position(|&c| !self.in_set(c, p, close))
-                .unwrap_or(rest.len()),
+    /// How many bytes from `s` on match `item`.
+    fn run(&self, s: usize, item: Item) -> usize {
+        let rest = &self.src[s..];
+        match item {
+            Item::Any => None,
+            Item::Lit(l) => rest.iter().position(|&c| c != l),
+            Item::Class { mask, neg } => rest.iter().position(|&c| self.chars.is(c, mask) == neg),
+            Item::Set { p, close } => rest.iter().position(|&c| !self.in_set(c, p, close)),
+        }
+        .unwrap_or(rest.len())
+    }
+
+    /// The last position from `from` to `to` where `next` matches, if the pattern goes on with
+    /// an item that has to.
+    fn last_match(&self, from: usize, to: usize, next: Option<Item>) -> Option<usize> {
+        let Some(it) = next else {
+            return Some(to);
         };
-        let next = self.must_match_next(end + 1);
-        for k in (0..=run).rev() {
-            if let Some(it) = next {
-                if !src.get(s + k).is_some_and(|&c| self.matches(it, c)) {
-                    continue;
-                }
-            }
-            if let Some(e) = self.go(s + k, end + 1)? {
-                return Ok(Some(e));
-            }
-        }
-        Ok(None)
+        (from..=to)
+            .rev()
+            .find(|&s| self.src.get(s).is_some_and(|&c| self.matches(it, c)))
     }
 
-    /// `x-` from `s`: take as few as possible.
-    fn lazy(&mut self, mut s: usize, p: usize, end: usize) -> Res<Option<usize>> {
-        let src = self.src;
-        let it = self.item(p, end);
-        let next = self.must_match_next(end + 1);
+    /// The first position from `s` on where `next` matches, over bytes that match `item`.
+    fn first_match(&self, mut s: usize, item: Item, next: Option<Item>) -> Option<usize> {
+        let Some(it) = next else {
+            return Some(s);
+        };
         loop {
-            let try_here = match next {
-                Some(n) => src.get(s).is_some_and(|&c| self.matches(n, c)),
-                None => true,
-            };
-            if try_here {
-                if let Some(e) = self.go(s, end + 1)? {
-                    return Ok(Some(e));
-                }
+            let c = *self.src.get(s)?;
+            if self.matches(it, c) {
+                return Some(s);
             }
-            if s < src.len() && self.matches(it, src[s]) {
-                s += 1;
-            } else {
-                return Ok(None);
+            if !self.matches(item, c) {
+                return None;
             }
+            s += 1;
         }
     }
 
-    fn open_capture(&mut self, s: usize, p: usize, ext: Extent) -> Res<Option<usize>> {
+    fn open_capture(&mut self, s: usize, position: bool) -> Res<()> {
         let level = self.caps.level;
         if level >= MAX_CAPTURES {
             return Err(PatternError::TooManyCaptures);
         }
+        let ext = if position {
+            Extent::Position
+        } else {
+            Extent::Open
+        };
         self.caps.caps[level] = (s, ext);
         self.caps.level += 1;
-        let r = self.go(s, p)?;
-        if r.is_none() {
-            self.caps.level -= 1;
-        }
-        Ok(r)
+        self.choose(Choice::Opened)
     }
 
-    fn close_capture(&mut self, s: usize, p: usize) -> Res<Option<usize>> {
+    fn close_capture(&mut self, s: usize) -> Res<()> {
         let caps = &mut *self.caps;
         let Some(i) = (0..caps.level)
             .rev()
@@ -481,11 +553,7 @@ impl<'a, 'c> Matcher<'a, 'c> {
             return Err(PatternError::InvalidPatternCapture);
         };
         caps.caps[i].1 = Extent::Len(s - caps.caps[i].0);
-        let r = self.go(s, p)?;
-        if r.is_none() {
-            self.caps.caps[i].1 = Extent::Open;
-        }
-        Ok(r)
+        self.choose(Choice::Closed(i))
     }
 
     fn back_reference(&self, s: usize, digit: u8) -> Res<Option<usize>> {
@@ -735,6 +803,34 @@ mod tests {
         assert_eq!(find(&"a".repeat(199), &deep), Ok(Some((1, 199))));
         let deep = "a?".repeat(200);
         assert_eq!(find(&"a".repeat(200), &deep), Err(PatternError::TooComplex));
+    }
+
+    /// A match goes back through its choices without using the native stack,
+    /// so the most complex pattern allowed needs no more than a simple one.
+    #[test]
+    fn choices_take_no_native_stack() {
+        std::thread::Builder::new()
+            .stack_size(48 << 10)
+            .spawn(|| {
+                let text = "a".repeat(198);
+                let optional = "a?".repeat(198) + "b";
+                assert_eq!(find(&(text.clone() + "b"), &optional), Ok(Some((1, 199))));
+                let lazy = ".-".repeat(198) + "$";
+                assert_eq!(find(&text, &lazy), Ok(Some((1, 198))));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// Going back past a capture's `(` or `)` undoes it.
+    #[test]
+    fn backing_up_undoes_captures() {
+        assert_eq!(cap("aab", "(a*)ab"), ["a"]);
+        assert_eq!(cap("aXaXb", "(.*)X(.-)b"), ["aXa", ""]);
+        assert_eq!(cap("abab!", "(a?)(b-)(a*)b!"), ["a", "b", "a"]);
+        assert_eq!(cap("xaay", "x(a-)(a?)y"), ["a", "a"]);
+        assert_eq!(cap("aaa", "(a-)%1a$"), ["a"]);
     }
 
     #[test]

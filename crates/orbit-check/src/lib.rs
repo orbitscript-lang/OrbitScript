@@ -126,9 +126,11 @@ impl Default for Config {
 /// rebuilding it.
 const MIN_TYPES_LIMIT: usize = 1 << 12;
 
-/// How deeply a module's code may nest. The checker recurses over it, unlike the compiler, and has
-/// to fit a 2 MiB thread stack in debug builds too.
-const MAX_DEPTH: u32 = 300;
+/// Runs `f`, a step of a recursion over code or types. When little is left of the native stack,
+/// `f` gets a new one from the heap, so nesting has no limit but memory.
+fn deep<T>(f: impl FnOnce() -> T) -> T {
+    stacker::maybe_grow(128 << 10, 2 << 20, f)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
@@ -458,7 +460,7 @@ impl Workspace {
         }
         let name = path.display().to_string();
         let options = orbit_orb_syntax::ParseOptions {
-            max_depth: MAX_DEPTH,
+            max_depth: u32::MAX,
             type_trees: true,
             stub: is_stub(&path),
             doc_comments: true,

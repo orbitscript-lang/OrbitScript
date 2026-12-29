@@ -1,5 +1,5 @@
-//! The formatter recurses over nested code, so it only accepts a depth that fits a 2 MiB thread
-//! stack (Rust's default for spawned threads), in debug builds too.
+//! Nested code is formatted without native recursion, so how deep it may nest is limited by
+//! memory only.
 
 use orbit_fmt::{Options, format};
 
@@ -70,35 +70,19 @@ const SHAPES: &[Shape] = &[
     ("scopes", |n| format!("{}f();", "scope ".repeat(n))),
 ];
 
-/// Formats `src`: false when it is nested too deeply.
-fn accepts(src: &str) -> bool {
-    match format(src.as_bytes(), Options::default()) {
-        Ok(_) => true,
-        Err(e) => {
-            assert!(e.message.contains("nested too deeply"), "{e}");
-            false
-        }
-    }
-}
-
+/// Every way code can nest, far deeper than native recursion could go.
 #[test]
-fn nesting_at_the_limit_fits_a_2_mib_stack() {
+fn deep_nesting_fits_a_2_mib_stack() {
     std::thread::Builder::new()
         .stack_size(2 << 20)
         .spawn(|| {
             for (shape, nest) in SHAPES {
-                assert!(!accepts(&nest(5000)), "{shape}");
-                let (mut ok, mut too_deep) = (1, 5000);
-                assert!(accepts(&nest(ok)), "{shape}");
-                while too_deep - ok > 1 {
-                    let mid = (ok + too_deep) / 2;
-                    if accepts(&nest(mid)) {
-                        ok = mid;
-                    } else {
-                        too_deep = mid;
-                    }
-                }
-                assert!(ok >= 45, "{shape}: only {ok} levels accepted");
+                let src = nest(1000);
+                let once = format(src.as_bytes(), Options::default())
+                    .unwrap_or_else(|e| panic!("{shape}: {e}"));
+                let twice = format(once.as_bytes(), Options::default())
+                    .unwrap_or_else(|e| panic!("{shape}: {e}"));
+                assert!(once == twice, "{shape}: a second pass changed the output");
             }
         })
         .unwrap()

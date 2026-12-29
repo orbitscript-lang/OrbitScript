@@ -1,10 +1,8 @@
-//! Deeply nested programs give HIR or an error, but never overflow the stack: every pass keeps
-//! its pending work on the heap. The tests run on a small stack, where a pass that
+//! Deeply nested programs compile, or give an error, but never overflow the stack: every pass
+//! keeps its pending work on the heap. The tests run on a small stack, where a pass that
 //! recursed over the source's nesting would overflow.
 
-use orbit_orb_syntax::{
-    ParseOptions, lower_collecting, parse, parse_recovering, parse_with, to_hir,
-};
+use orbit_orb_syntax::{ParseOptions, parse, parse_recovering, to_hir};
 
 const STACK: usize = 128 << 10;
 const LEVELS: usize = 5_000;
@@ -77,6 +75,9 @@ const SHAPES: &[Shape] = &[
     ("logical operators", |n| {
         format!("let x = {}true{};", "true && (".repeat(n), ")".repeat(n))
     }),
+    ("scope statements", |n| {
+        format!("extern f; {}f();", "scope ".repeat(n))
+    }),
     ("scopes", |n| {
         format!("{}{}", "scope {".repeat(n), "}".repeat(n))
     }),
@@ -87,13 +88,6 @@ const SHAPES: &[Shape] = &[
         format!("let x: {}int{} = [];", "[".repeat(n), "]".repeat(n))
     }),
 ];
-
-fn unlimited() -> ParseOptions {
-    ParseOptions {
-        max_depth: u32::MAX,
-        ..ParseOptions::default()
-    }
-}
 
 /// Runs `f` on a thread with a small stack.
 fn on_small_stack(f: impl FnOnce() + Send + 'static) {
@@ -106,13 +100,16 @@ fn on_small_stack(f: impl FnOnce() + Send + 'static) {
 }
 
 #[test]
-fn nesting_needs_no_stack() {
+fn nesting_has_no_limit() {
     on_small_stack(|| {
         for (shape, nest) in SHAPES {
-            let ast = parse_with("test", nest(LEVELS).as_bytes(), &unlimited())
+            let hir = to_hir("test", nest(LEVELS).as_bytes(), &ParseOptions::default())
                 .unwrap_or_else(|d| panic!("{shape}: {}", d.to_message("test")));
-            let errors = lower_collecting(&ast);
-            assert!(errors.is_empty(), "{shape}: {errors:?}");
+            // A function has 255 registers, which some of the shapes run out of.
+            if let Err(e) = orbit_compiler::compile(&hir) {
+                let e = e.to_string();
+                assert!(e.contains("too many"), "{shape}: {e}");
+            }
         }
     });
 }
@@ -125,8 +122,8 @@ fn unclosed_nesting_is_an_error() {
         for (shape, nest) in SHAPES {
             let mut src = nest(LEVELS).into_bytes();
             src.truncate(src.len() / 2);
-            assert!(parse_with("test", &src, &unlimited()).is_err(), "{shape}");
-            let (_, errors) = parse_recovering("test", &src, &unlimited());
+            assert!(parse("test", &src).is_err(), "{shape}");
+            let (_, errors) = parse_recovering("test", &src, &ParseOptions::default());
             assert!(!errors.is_empty(), "{shape}");
         }
     });
@@ -171,29 +168,4 @@ fn a_limit_can_be_set() {
             );
         }
     });
-}
-
-/// The default limit, for the compiler, which recurses: whatever is accepted must fit Rust's
-/// default stack for spawned threads, in debug builds too.
-#[test]
-fn compiling_at_the_default_limit_fits_a_2_mib_stack() {
-    let compile = |src: String| {
-        let hir = to_hir("test", src.as_bytes(), &ParseOptions::default()).map_err(drop)?;
-        // Some shapes run out of registers.
-        let _ = orbit_compiler::compile(&hir);
-        Ok::<(), ()>(())
-    };
-    let run = move || {
-        for (shape, nest) in SHAPES {
-            assert!(compile(nest(1000)).is_err(), "{shape}");
-            let deepest = (1..=200).rev().find(|&n| compile(nest(n)).is_ok());
-            assert!(deepest >= Some(45), "{shape}: {deepest:?}");
-        }
-    };
-    std::thread::Builder::new()
-        .stack_size(2 << 20)
-        .spawn(run)
-        .unwrap()
-        .join()
-        .unwrap();
 }

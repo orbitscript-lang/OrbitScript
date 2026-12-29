@@ -29,7 +29,10 @@ flowchart LR
 - **It prints from the AST.** Literals, names and comments are copied from the source as written, so no string, number or comment is ever rewritten. Type annotations are re-spaced token by token from the source, so parentheses the type tree flattens stay.
 - **Each node first tries one line.** When that is wider than 100 columns, or can't be one line (a block body, a comment inside it), it breaks the way its kind does: lists one entry per line with a trailing comma, operator chains before each operator of the loosest kind, method chains of two or more calls before each `.`. A call whose last argument is a closure, a table literal, a `match` or a string written over several lines, or whose only argument is another call, keeps the earlier arguments on its line and breaks inside the last one (`f(a, #{` ... `})`, `say(string::format(` ... `))`), as rustfmt does.
 - **Comments are placed between entries**: statements, items, list entries, fields, variants, `match` arms, parameters and `use` names. A comment on an entry's last line stays at the end of that line, a comment on its own line goes with the entry after it, and a comment after an opening `{`, `(` or `[` stays there. A comment anywhere else (inside an expression, say `1 + /* x */ 2`) can't be placed yet, and the module is refused.
-- **It refuses rather than breaks.** A module with a syntax error is not formatted. The printer's output is parsed again and compared with the input: each top-level statement's AST is dumped without spans, with names written out, and the comments are compared as text. Any difference is an internal error and the input is left alone.
+- **It refuses rather than breaks.** A module with a syntax error is not formatted. The printer's output is parsed again and compared with the input: the two trees are walked side by side, leaving out spans and comparing names as text, and so are the comments. Any difference is an internal error and the input is left alone.
+
+- **Nesting has no limit but memory.** Printing a construct writes its text in order and puts its parts on a heap-allocated stack, and a loop prints those next (`Printer::run`); the comparison of the trees is a loop too. Only the one-line forms recurse, and they give up once wider than a line, so they go at most 100 levels deep. Since each level is indented, the output of code nested `n` deep in blocks grows with the square of `n`.
+- **A last argument starts on its call's line on trial.** Whether it may stay depends only on whether that line fits, so the printer decides when the line is complete, and otherwise takes back what it printed and puts one argument on each line.
 
 ## The style
 
@@ -49,4 +52,4 @@ flowchart LR
 
 ## Testing
 
-`crates/orbit-fmt/tests/format.rs` has hand-written cases for each rule, and formats every `.orb` and `.orbi` file in the repository twice: the first pass must succeed and the second must change nothing. The repository's own files are kept formatted, except `editors/vscode/test/grammar/sample.orb`, whose assertion comments point at columns of the line above them.
+`crates/orbit-fmt/tests/format.rs` has hand-written cases for each rule, and formats every `.orb` and `.orbi` file in the repository twice: the first pass must succeed and the second must change nothing. `tests/nesting.rs` formats every way code can nest 1,000 levels deep. The repository's own files are kept formatted, except `editors/vscode/test/grammar/sample.orb`, whose assertion comments point at columns of the line above them.

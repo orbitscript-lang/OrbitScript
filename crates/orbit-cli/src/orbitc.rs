@@ -213,6 +213,11 @@ fn run_orbitscript(cli: &Cli, bytes: &[u8], source: &[u8], name: &str) -> Result
             "{name}: --ast is not available for OrbitScript yet"
         )),
         Stage::Hir => {
+            // The printer recurses over nested code, unlike the compiler.
+            let options = orbit_orb_syntax::ParseOptions {
+                max_depth: 200,
+                ..options
+            };
             let hir =
                 orbit_orb_syntax::to_hir(name, bytes, &options).map_err(|d| d.to_message(name))?;
             let _ = std::io::stdout().write_all(orbit_hir::print(&hir).as_bytes());

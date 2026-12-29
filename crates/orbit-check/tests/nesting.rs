@@ -1,5 +1,5 @@
-//! The checker recurses over nested code, so it only accepts a depth that fits a 2 MiB thread
-//! stack (Rust's default for spawned threads), in debug builds too.
+//! The checker recurses over nested code, but goes on on a new stack from the heap when the
+//! thread's runs low, so how deep code may nest is limited by memory only.
 
 use std::path::Path;
 
@@ -80,16 +80,12 @@ impl Sources for NoFiles {
     }
 }
 
-/// Checks `src`: false when it is nested too deeply.
-fn accepts(src: &str) -> bool {
+/// Checks `src`, which may not fail as nested too deeply, and asks for what an editor would.
+fn check(shape: &str, src: &str) {
     let mut ws = Workspace::new(Config::default(), Box::new(NoFiles));
     let f = ws.set_source(Path::new("/m/nested.orb"), src.as_bytes().to_vec());
-    let mut accepted = true;
     for d in ws.diagnostics(f) {
-        if d.code.to_string() == "T0001" {
-            assert!(d.message.contains("nested too deeply"), "{}", d.message);
-            accepted = false;
-        }
+        assert_ne!(d.code.to_string(), "T0001", "{shape}: {}", d.message);
     }
     for at in [src.len() / 2, src.len() - 2] {
         ws.type_at(f, at as u32);
@@ -98,30 +94,52 @@ fn accepts(src: &str) -> bool {
         ws.signature_at(f, at as u32);
     }
     ws.document_symbols(f);
-    accepted
 }
 
-#[test]
-fn nesting_at_the_limit_fits_a_2_mib_stack() {
+fn on_a_small_stack(f: fn()) {
     std::thread::Builder::new()
-        .stack_size(2 << 20)
-        .spawn(|| {
-            for (shape, nest) in SHAPES {
-                assert!(!accepts(&nest(5000)), "{shape}");
-                let (mut ok, mut too_deep) = (1, 5000);
-                assert!(accepts(&nest(ok)), "{shape}");
-                while too_deep - ok > 1 {
-                    let mid = (ok + too_deep) / 2;
-                    if accepts(&nest(mid)) {
-                        ok = mid;
-                    } else {
-                        too_deep = mid;
-                    }
-                }
-                assert!(ok >= 45, "{shape}: only {ok} levels accepted");
-            }
-        })
+        .stack_size(512 << 10)
+        .spawn(f)
         .unwrap()
         .join()
         .unwrap();
+}
+
+#[test]
+fn deep_nesting_fits_a_small_stack() {
+    on_a_small_stack(|| {
+        for (shape, nest) in SHAPES {
+            check(shape, &nest(2000));
+        }
+    });
+}
+
+/// The type of each function here needs the next one's.
+#[test]
+fn a_long_line_of_functions_fits_a_small_stack() {
+    on_a_small_stack(|| {
+        let n = 2000;
+        let mut src: String = (0..n)
+            .map(|i| format!("fn f{i}(x) {{ f{}(x) }}\n", i + 1))
+            .collect();
+        src.push_str(&format!("fn f{n}(x) {{ 1 }}\nlet a = f0(1);\n"));
+        check("functions", &src);
+    });
+}
+
+/// Types nest as deep as the code that makes them: comparing, substituting and showing them.
+#[test]
+fn deep_types_fit_a_small_stack() {
+    on_a_small_stack(|| {
+        let n = 2000;
+        let (open, close) = ("[".repeat(n), "]".repeat(n));
+        check(
+            "types",
+            &format!(
+                "fn id<T>(x: T) -> T {{ x }}\n\
+                 let a: {open}int{close} = {open}1{close};\n\
+                 let b: {open}string{close} = id(a);\n"
+            ),
+        );
+    });
 }

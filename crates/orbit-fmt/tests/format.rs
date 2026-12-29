@@ -289,3 +289,22 @@ fn long_chains_fit_a_2_mib_stack() {
         .join()
         .unwrap();
 }
+
+/// What fits depends on the whole line, with the `scope` before a statement.
+#[test]
+fn scope_counts_towards_the_width() {
+    let name = "x".repeat(80);
+    case(
+        &format!("scope {name} = 1234567890;"),
+        &format!("scope {name} = 1234567890;\n"),
+    );
+    let name = "x".repeat(40);
+    case(
+        &format!("scope f({name}, {name}, 123);"),
+        &format!("scope f({name}, {name}, 123);\n"),
+    );
+    case(
+        &format!("scope f({name}, {name}, 12345678);"),
+        &format!("scope f(\n    {name},\n    {name},\n    12345678,\n);\n"),
+    );
+}
