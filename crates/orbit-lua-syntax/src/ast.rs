@@ -206,39 +206,6 @@ impl Expr {
     }
 }
 
-impl ExprKind {
-    /// [`Expr::chain_lhs`], taken out; the rest of the link is dropped.
-    fn into_chain_lhs(self) -> Option<Box<Expr>> {
-        match self {
-            ExprKind::Index { obj, .. } | ExprKind::Method { obj, .. } => Some(obj),
-            ExprKind::Call { callee, .. } => Some(callee),
-            ExprKind::Binary { lhs, .. } => Some(lhs),
-            _ => None,
-        }
-    }
-}
-
-/// How many links a chain has before dropping it takes a loop.
-const SHORT_CHAIN: usize = 16;
-
-impl Drop for Expr {
-    /// Drops a long chain's links one at a time, as [`Expr::chain_lhs`] explains. A short one
-    /// drops as usual, which is cheaper.
-    fn drop(&mut self) {
-        let mut link: &Expr = self;
-        for _ in 0..SHORT_CHAIN {
-            match link.chain_lhs() {
-                Some(lhs) => link = lhs,
-                None => return,
-            }
-        }
-        let mut kind = std::mem::replace(&mut self.kind, ExprKind::Nil);
-        while let Some(mut lhs) = kind.into_chain_lhs() {
-            kind = std::mem::replace(&mut lhs.kind, ExprKind::Nil);
-        }
-    }
-}
-
 #[derive(Debug)]
 pub enum ExprKind {
     Nil,
@@ -395,5 +362,41 @@ impl UnOp {
             UnOp::Len => "#",
             UnOp::BNot => "~",
         }
+    }
+}
+
+// Dropping a deeply nested program must not overflow the native stack: every way a tree can nest
+// goes through one of these.
+
+impl Drop for Expr {
+    fn drop(&mut self) {
+        if !self.kind.is_leaf() {
+            orbit_hir::drop_nested(&mut self.kind, ExprKind::Nil);
+        }
+    }
+}
+
+impl Drop for Block {
+    fn drop(&mut self) {
+        if !self.stmts.is_empty() {
+            orbit_hir::drop_nested(&mut self.stmts, Vec::new());
+        }
+    }
+}
+
+impl ExprKind {
+    fn is_leaf(&self) -> bool {
+        matches!(
+            self,
+            ExprKind::Nil
+                | ExprKind::True
+                | ExprKind::False
+                | ExprKind::Int(_)
+                | ExprKind::Float(_)
+                | ExprKind::Str(_)
+                | ExprKind::Vararg
+                | ExprKind::Name(_)
+                | ExprKind::Error
+        )
     }
 }
