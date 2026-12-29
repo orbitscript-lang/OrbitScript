@@ -15,6 +15,7 @@ path = "src/main.rs"
 [dependencies]
 orbit-hir = { path = "../orbit-hir" }
 orbit-orb-syntax = { path = "../orbit-orb-syntax" }
+stacker = "0.1"
 
 [dev-dependencies]
 # tests/stubs.rs compares the bundled stubs with the libraries the runtime installs.

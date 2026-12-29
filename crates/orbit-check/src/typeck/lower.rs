@@ -30,79 +30,82 @@ impl<'a> Lowering<'_, 'a, '_, '_> {
     }
 
     pub fn lower(&mut self, t: &ast::Type) -> TypeId {
-        let any = self.types.any;
-        let Some(kind) = &t.kind else {
-            return any;
-        };
-        match &**kind {
-            TypeKind::Path { segments, args } => {
-                let last = segments[segments.len() - 1];
-                let args: Vec<TypeId> = args.iter().map(|a| self.lower(a)).collect();
-                if let Some(id) = self.syms.ref_at(last.span) {
-                    if let Some(k) = self.syms.kind(id) {
-                        return self.named_type(id, k, args);
+        crate::deep(|| {
+            let any = self.types.any;
+            let Some(kind) = &t.kind else {
+                return any;
+            };
+            match &**kind {
+                TypeKind::Path { segments, args } => {
+                    let last = segments[segments.len() - 1];
+                    let args: Vec<TypeId> = args.iter().map(|a| self.lower(a)).collect();
+                    if let Some(id) = self.syms.ref_at(last.span) {
+                        if let Some(k) = self.syms.kind(id) {
+                            return self.named_type(id, k, args);
+                        }
+                    }
+                    if segments.len() == 1 {
+                        let name = self.text(last.sym);
+                        self.types.builtin(&name)
+                    } else {
+                        any
                     }
                 }
-                if segments.len() == 1 {
-                    let name = self.text(last.sym);
-                    self.types.builtin(&name)
-                } else {
-                    any
+                TypeKind::Nil => self.types.nil,
+                TypeKind::SelfType => self.self_type.unwrap_or(any),
+                TypeKind::Optional(t) => {
+                    let t = self.lower(t);
+                    self.types.optional(t)
+                }
+                TypeKind::Union(ts) => {
+                    let ts: Vec<TypeId> = ts.iter().map(|t| self.lower(t)).collect();
+                    self.types.union(&ts)
+                }
+                TypeKind::Array(t) => {
+                    let t = self.lower(t);
+                    self.types.intern(Ty::Array(t))
+                }
+                TypeKind::Map { key, value } => {
+                    let (k, v) = (self.lower(key), self.lower(value));
+                    self.types.intern(Ty::Map(k, v))
+                }
+                TypeKind::Record(fields) => {
+                    let mut fs: Vec<(String, TypeId)> = fields
+                        .iter()
+                        .map(|f| (self.text(f.name.sym), self.lower(&f.ty)))
+                        .collect();
+                    fs.sort_by(|a, b| a.0.cmp(&b.0));
+                    fs.dedup_by(|a, b| a.0 == b.0);
+                    self.types.intern(Ty::Record {
+                        fields: fs,
+                        inferred: false,
+                    })
+                }
+                TypeKind::Tuple(ts) if ts.len() == 1 => self.lower(&ts[0]),
+                TypeKind::Tuple(ts) if ts.is_empty() => self.types.nil,
+                // Several values, or `...T`, only make sense as results (`lower_results`).
+                TypeKind::Tuple(_) | TypeKind::Rest(_) | TypeKind::Error => any,
+                TypeKind::Fn { params, rest, ret } => {
+                    let lowered: Vec<TypeId> = params.iter().map(|p| self.lower(p)).collect();
+                    let required =
+                        self.required(params.iter().map(Some).zip(lowered.iter().copied()));
+                    let params = lowered;
+                    let rest = rest.as_ref().map(|r| self.lower(r));
+                    let results = Some(match ret {
+                        Some(r) => self.lower_results(r),
+                        None => Vec::new(),
+                    });
+                    self.types.intern(Ty::Fn(FnTy {
+                        params,
+                        rest,
+                        results,
+                        required,
+                        method: false,
+                        generics: Vec::new(),
+                    }))
                 }
             }
-            TypeKind::Nil => self.types.nil,
-            TypeKind::SelfType => self.self_type.unwrap_or(any),
-            TypeKind::Optional(t) => {
-                let t = self.lower(t);
-                self.types.optional(t)
-            }
-            TypeKind::Union(ts) => {
-                let ts: Vec<TypeId> = ts.iter().map(|t| self.lower(t)).collect();
-                self.types.union(&ts)
-            }
-            TypeKind::Array(t) => {
-                let t = self.lower(t);
-                self.types.intern(Ty::Array(t))
-            }
-            TypeKind::Map { key, value } => {
-                let (k, v) = (self.lower(key), self.lower(value));
-                self.types.intern(Ty::Map(k, v))
-            }
-            TypeKind::Record(fields) => {
-                let mut fs: Vec<(String, TypeId)> = fields
-                    .iter()
-                    .map(|f| (self.text(f.name.sym), self.lower(&f.ty)))
-                    .collect();
-                fs.sort_by(|a, b| a.0.cmp(&b.0));
-                fs.dedup_by(|a, b| a.0 == b.0);
-                self.types.intern(Ty::Record {
-                    fields: fs,
-                    inferred: false,
-                })
-            }
-            TypeKind::Tuple(ts) if ts.len() == 1 => self.lower(&ts[0]),
-            TypeKind::Tuple(ts) if ts.is_empty() => self.types.nil,
-            // Several values, or `...T`, only make sense as results (`lower_results`).
-            TypeKind::Tuple(_) | TypeKind::Rest(_) | TypeKind::Error => any,
-            TypeKind::Fn { params, rest, ret } => {
-                let lowered: Vec<TypeId> = params.iter().map(|p| self.lower(p)).collect();
-                let required = self.required(params.iter().map(Some).zip(lowered.iter().copied()));
-                let params = lowered;
-                let rest = rest.as_ref().map(|r| self.lower(r));
-                let results = Some(match ret {
-                    Some(r) => self.lower_results(r),
-                    None => Vec::new(),
-                });
-                self.types.intern(Ty::Fn(FnTy {
-                    params,
-                    rest,
-                    results,
-                    required,
-                    method: false,
-                    generics: Vec::new(),
-                }))
-            }
-        }
+        })
     }
 
     /// How many of these parameters need an argument: up to the last one whose annotation isn't

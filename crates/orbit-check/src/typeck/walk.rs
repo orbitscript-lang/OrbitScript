@@ -21,34 +21,36 @@ pub(super) fn walk_block<'a>(b: &'a ast::Block, f: &mut dyn FnMut(Node<'a>) -> b
 }
 
 fn walk_stmt<'a>(s: &'a ast::Stmt, f: &mut dyn FnMut(Node<'a>) -> bool) {
-    if !f(Node::Stmt(s)) {
-        return;
-    }
-    match &s.kind {
-        StmtKind::Error => {}
-        StmtKind::Let { value, .. } => {
-            if let Some(v) = value {
-                walk_expr(v, f);
+    crate::deep(|| {
+        if !f(Node::Stmt(s)) {
+            return;
+        }
+        match &s.kind {
+            StmtKind::Error => {}
+            StmtKind::Let { value, .. } => {
+                if let Some(v) = value {
+                    walk_expr(v, f);
+                }
             }
-        }
-        StmtKind::Expr(e) => walk_expr(e, f),
-        StmtKind::Assign { targets, value } => {
-            for t in targets {
-                walk_expr(t, f);
+            StmtKind::Expr(e) => walk_expr(e, f),
+            StmtKind::Assign { targets, value } => {
+                for t in targets {
+                    walk_expr(t, f);
+                }
+                walk_expr(value, f);
             }
-            walk_expr(value, f);
+            StmtKind::CompoundAssign { target, value, .. } => {
+                walk_expr(target, f);
+                walk_expr(value, f);
+            }
+            StmtKind::Scope(inner) => walk_stmt(inner, f),
+            StmtKind::Item(item) => walk_item(item, f),
         }
-        StmtKind::CompoundAssign { target, value, .. } => {
-            walk_expr(target, f);
-            walk_expr(value, f);
-        }
-        StmtKind::Scope(inner) => walk_stmt(inner, f),
-        StmtKind::Item(item) => walk_item(item, f),
-    }
+    })
 }
 
 fn walk_item<'a>(item: &'a ast::Item, f: &mut dyn FnMut(Node<'a>) -> bool) {
-    match &item.kind {
+    crate::deep(|| match &item.kind {
         ItemKind::Fn(d) => {
             if let Some(b) = &d.body {
                 walk_block(b, f);
@@ -63,41 +65,43 @@ fn walk_item<'a>(item: &'a ast::Item, f: &mut dyn FnMut(Node<'a>) -> bool) {
             walk_expr(v, f)
         }
         _ => {}
-    }
+    })
 }
 
 /// Chains of operators and suffixes (`a + b + c`, `a.b(c)[d]`) and `else if` chains are trees
 /// as deep as they are long, so they are walked in a loop: down a chain's left operands, then
 /// back up through each link's other operands, and on along `else`.
 fn walk_expr<'a>(e: &'a ast::Expr, f: &mut dyn FnMut(Node<'a>) -> bool) {
-    let mut links = Vec::new();
-    let mut next = Some(e);
-    while let Some(e) = next.take() {
-        if !f(Node::Expr(e)) {
-            break;
-        }
-        if let Some(lhs) = e.chain_lhs() {
-            links.push(e);
-            next = Some(lhs);
-        } else if let ExprKind::If { cond, then, else_ } = &e.kind {
-            walk_expr(cond, f);
-            walk_block(then, f);
-            next = else_.as_deref();
-        } else {
-            walk_children(e, f);
-        }
-    }
-    for link in links.into_iter().rev() {
-        match &link.kind {
-            ExprKind::Index { key: x, .. } | ExprKind::Binary { rhs: x, .. } => walk_expr(x, f),
-            ExprKind::Call { args, .. } | ExprKind::MethodCall { args, .. } => {
-                for a in args {
-                    walk_expr(a, f);
-                }
+    crate::deep(|| {
+        let mut links = Vec::new();
+        let mut next = Some(e);
+        while let Some(e) = next.take() {
+            if !f(Node::Expr(e)) {
+                break;
             }
-            _ => {}
+            if let Some(lhs) = e.chain_lhs() {
+                links.push(e);
+                next = Some(lhs);
+            } else if let ExprKind::If { cond, then, else_ } = &e.kind {
+                walk_expr(cond, f);
+                walk_block(then, f);
+                next = else_.as_deref();
+            } else {
+                walk_children(e, f);
+            }
         }
-    }
+        for link in links.into_iter().rev() {
+            match &link.kind {
+                ExprKind::Index { key: x, .. } | ExprKind::Binary { rhs: x, .. } => walk_expr(x, f),
+                ExprKind::Call { args, .. } | ExprKind::MethodCall { args, .. } => {
+                    for a in args {
+                        walk_expr(a, f);
+                    }
+                }
+                _ => {}
+            }
+        }
+    })
 }
 
 /// Walks the children of `e`, which is neither a chain link nor an `if`.
