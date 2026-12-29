@@ -43,7 +43,7 @@ boot() {
     dir=target/boot-$arch
     rm -rf "$dir"
     mkdir -p "$dir/disk/EFI/BOOT"
-    cp disk/* "$dir/disk/"
+    cp -r disk/. "$dir/disk/"
     cp "target/$arch-unknown-uefi/release/orbit-uefi.efi" "$dir/disk/EFI/BOOT/$name"
     cp "$vars" "$dir/vars.fd"
 
@@ -61,6 +61,12 @@ boot() {
     sed 's/\x1b\[[0-9;=?]*[A-Za-z]//g' "$dir/serial.log" | tr -d '\r' | grep -a . | tail -n 25
     if ! grep -aq '^orbit-uefi: passed' <(tr -d '\r' <"$dir/serial.log"); then
         echo "$arch: failed (qemu's exit status was $status)" >&2
+        return 1
+    fi
+    # `print` ends its lines as the console needs, or they would not go back
+    # to the left edge of the screen.
+    if ! grep -aq $'on the console\r' "$dir/serial.log"; then
+        echo "$arch: failed (print ended its line without a carriage return)" >&2
         return 1
     fi
 }

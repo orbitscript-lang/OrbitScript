@@ -131,32 +131,10 @@ fn print_goes_where_the_host_says() {
     assert_eq!(*out.0.borrow(), b"in the host\t1\n");
 }
 
+/// `disk/library.lua` checks every library, as docs/uefi.md lists them.
 fn libraries() {
     let mut iso = isolate();
-    exec(
-        &mut iso,
-        r#"
-        assert(io == nil and os == nil)
-        assert(string.format("%.3f %5d|%s", 1 / 3, 42, "x") == "0.333    42|x")
-        assert(1e15 + 0.5 == 1000000000000000.5 and math.sin(0) == 0.0)
-        assert(math.type(2 ^ 53) == "float" and 7 // -2 == -4)
-        local a, b = math.random(1 << 60), math.random(1 << 60)
-        assert(a ~= b)
-        math.randomseed(7)
-        local x = math.random(1000)
-        math.randomseed(7)
-        assert(x == math.random(1000))
-        local json = require("std.json")
-        assert(json.decode('{"a": [1, 2.5]}').a[2] == 2.5)
-        local f, e = loadfile("\\missing.lua")
-        assert(not f and e:find("cannot open"), e)
-        local f = assert(loadfile("\\config.orb"))
-        assert(load(string.dump(function() return 3 end))() == 3)
-        local ok, e = pcall(error, { code = 5 })
-        assert(not ok and e.code == 5)
-        assert(coroutine.wrap(function(n) return n + 1 end)(4) == 5)
-        "#,
-    );
+    exec(&mut iso, r#"assert(dofile("\\library.lua"))"#);
 }
 
 /// Every arena starts small and moves to a larger allocation as it fills.

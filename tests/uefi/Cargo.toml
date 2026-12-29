@@ -16,7 +16,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-orbit = { path = "../../crates/orbit", default-features = false }
+orbit = { path = "../../crates/orbit", default-features = false, features = ["debug"] }
 orbit-std = { path = "../../crates/orbit-std", default-features = false, features = ["json"] }
 uefi = { version = "0.42", features = ["alloc"] }
 uefi-std-entry = { path = "entry" }

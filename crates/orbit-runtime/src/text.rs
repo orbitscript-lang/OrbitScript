@@ -1,8 +1,9 @@
-//! Text streams' line endings (Windows text mode).
+//! Text streams' line endings (Windows text mode, which UEFI shares).
 //!
 //! On Windows the C library writes a text stream's `\n` as `\r\n` and reads
 //! `\r\n` back as `\n`, ending input at a Ctrl-Z; a stream opened with `b`
-//! is binary. Elsewhere text and binary streams are the same. An isolate
+//! is binary. UEFI's console needs `\r\n` too, so text streams are the same
+//! there. Elsewhere text and binary streams are the same. An isolate
 //! chooses with [`LineEndings`]: the pure byte transforms are here, the
 //! streams in `orbit-std`.
 
@@ -15,7 +16,8 @@ pub const END_OF_TEXT: u8 = 0x1a;
 /// pipes, script files) treat line endings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LineEndings {
-    /// The platform's text mode, as the C library's: on Windows `\n` is
+    /// The platform's text mode, as the C library's: on Windows, and on
+    /// UEFI, whose console has the same line ends, `\n` is
     /// written as `\r\n`, `\r\n` reads as `\n` and a Ctrl-Z ends input;
     /// elsewhere bytes pass unchanged.
     #[default]
@@ -28,7 +30,7 @@ pub enum LineEndings {
 impl LineEndings {
     /// Whether text streams translate on this platform.
     pub fn translates(self) -> bool {
-        cfg!(windows) && self == LineEndings::Native
+        cfg!(any(windows, target_os = "uefi")) && self == LineEndings::Native
     }
 }
 
@@ -141,9 +143,75 @@ impl TextDecoder {
     }
 }
 
+/// Writes a script's bytes to UEFI's console, which takes text: std refuses
+/// bytes that aren't UTF-8 and keeps them in its buffer, so that everything
+/// printed later fails too, and `println!` panics. Those bytes come out as
+/// `\u{FFFD}` instead, and NUL, which would end the text, is left out.
+#[cfg(any(target_os = "uefi", test))]
+#[derive(Debug)]
+pub(crate) struct ConsoleWriter<W> {
+    out: W,
+    /// The start of a character whose other bytes are still to come.
+    held: Vec<u8>,
+}
+
+#[cfg(any(target_os = "uefi", test))]
+impl<W: Write> ConsoleWriter<W> {
+    pub(crate) fn new(out: W) -> Self {
+        ConsoleWriter {
+            out,
+            held: Vec::new(),
+        }
+    }
+
+    fn write_lossy(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let text = String::from_utf8_lossy(bytes).replace('\0', "");
+        self.out.write_all(text.as_bytes())
+    }
+}
+
+#[cfg(any(target_os = "uefi", test))]
+impl<W: Write> Write for ConsoleWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut bytes = std::mem::take(&mut self.held);
+        bytes.extend_from_slice(buf);
+        // An error with no length is a character cut off by the end.
+        let mut end = 0;
+        while let Err(e) = std::str::from_utf8(&bytes[end..]) {
+            end += e.valid_up_to();
+            match e.error_len() {
+                Some(n) => end += n,
+                None => {
+                    self.held = bytes.split_off(end);
+                    break;
+                }
+            }
+        }
+        self.write_lossy(&bytes)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let held = std::mem::take(&mut self.held);
+        self.write_lossy(&held)?;
+        self.out.flush()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_console_gets_only_text() {
+        let mut w = ConsoleWriter::new(Vec::new());
+        w.write_all(b"a\xffb\0c \xe2\x82").unwrap();
+        assert_eq!(w.out, "a\u{FFFD}bc ".as_bytes());
+        w.write_all(b"\xac \xe2").unwrap();
+        w.flush().unwrap();
+        w.write_all("ä".as_bytes()).unwrap();
+        assert_eq!(w.out, "a\u{FFFD}bc € \u{FFFD}ä".as_bytes());
+    }
 
     fn decode(raw: &[u8]) -> (Vec<u8>, TextDecoder) {
         let mut d = TextDecoder::default();

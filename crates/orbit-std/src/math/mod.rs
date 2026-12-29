@@ -11,6 +11,13 @@ use rng::Xoshiro;
 
 /// Open the library. Returns the `math` table.
 pub fn open<'s>(s: &'s Scope<'s>) -> Result<Table<'s>, Error> {
+    // The generator is otherwise made on first use, without the isolate's
+    // seed. Only on UEFI does that leave it without random numbers.
+    #[cfg(target_os = "uefi")]
+    {
+        let seeded = Xoshiro::from_entropy(s.hash_seed()).0;
+        s.extension(|g: &mut Xoshiro| *g = seeded);
+    }
     let m = s.create_table();
     m.add_native::<floor>()?;
     m.add_native::<ceil>()?;
@@ -346,7 +353,7 @@ fn random(s: &mut Stack<'_>) -> StackResult<Number> {
 #[native(name = "math.randomseed")]
 fn randomseed(s: &mut Stack<'_>) -> StackResult<(i64, i64)> {
     let (seeded, n1, n2) = if s.top() == 0 {
-        Xoshiro::from_entropy()
+        Xoshiro::from_entropy(s.hash_seed())
     } else {
         let n1 = s.check_integer(1)? as u64;
         let n2 = s.opt_integer(2, 0)? as u64;
