@@ -6,6 +6,15 @@
 //! lists one entry per line, operator chains before each operator, method chains before each
 //! `.`. Comments are placed between the entries of a sequence (statements, list entries,
 //! arms, fields); one anywhere else can't be placed yet, and the file is left alone.
+//!
+//! Printing is a loop over a stack of [`Todo`]s, so nesting has no limit but memory. A method
+//! that prints a construct writes its text in order, and what it says of the parts (a nested
+//! expression, a block) and after them waits on the stack until the method returns
+//! ([`Printer::run`]). So a method can't see what its parts printed: one that has to know, or
+//! that places comments after a part, is a [`Todo`] of its own. One-line forms are the
+//! exception: they recurse, no deeper than a line is wide.
+
+use std::borrow::Cow;
 
 use orbit_hir::Span;
 use orbit_orb_syntax::ast::*;
@@ -25,9 +34,85 @@ pub(crate) struct Printer<'a> {
     used: Vec<bool>,
     /// The first construct the printer couldn't print, as an offset and a reason.
     pub(crate) failure: Option<(u32, &'static str)>,
-    /// Columns the next [`Printer::expr`] leaves free at its end, for what follows it on
-    /// its last line (`;`, `,`, `)`).
-    reserve: usize,
+    out: String,
+    /// What is left to print, the next last.
+    todo: Vec<Todo<'a>>,
+    /// How many of `todo` the method that is running found there: the rest are its own, still
+    /// in the order it said them.
+    waiting: usize,
+    /// The calls whose last argument is being printed from the call's line, while that line
+    /// isn't complete.
+    trials: Vec<Trial<'a>>,
+}
+
+/// Something left to print. `ind` is the indentation of the line it starts on, and `reserve`
+/// the columns to leave free at its end, for what follows on its last line (`;`, `,`, `)`).
+enum Todo<'a> {
+    Text(Cow<'a, str>),
+    Spaces(usize),
+    Stmt {
+        s: &'a Stmt,
+        ind: usize,
+    },
+    Expr {
+        e: &'a Expr,
+        ind: usize,
+        reserve: usize,
+    },
+    Block {
+        b: &'a Block,
+        ind: usize,
+    },
+    Link {
+        link: Link<'a>,
+        ind: usize,
+        reserve: usize,
+    },
+    /// An operator and its right side, in a chain that is broken before each operator.
+    Operand {
+        op: BinOp,
+        e: &'a Expr,
+        ind: usize,
+        reserve: usize,
+        /// Whether it comes after the chain's first operand.
+        second: bool,
+    },
+    List(List<'a>),
+    /// The rest of a sequence.
+    Seq(Box<Seq<'a>>),
+    /// The `)` after a last argument printed from the call's line.
+    TrialEnd,
+}
+
+/// `open entries close`, one entry per line.
+struct List<'a> {
+    open: &'static str,
+    close: &'static str,
+    els: Vec<El<'a>>,
+    ind: usize,
+    span: Span,
+}
+
+/// Entries printed one per line at indentation `ind`.
+struct Seq<'a> {
+    entries: std::vec::IntoIter<Placed<'a>>,
+    ind: usize,
+    /// Where the last entry ends.
+    after: u32,
+    /// Where the sequence ends.
+    end: u32,
+    /// The end of what was printed last.
+    last: Option<u32>,
+}
+
+/// A call's arguments printed with the last one starting on the call's line. That stands when
+/// the last one breaks and the line up to there fits; otherwise the arguments go one per line.
+struct Trial<'a> {
+    /// Where the arguments start in the output.
+    out: usize,
+    /// How much of `todo` comes after the arguments.
+    todo: usize,
+    instead: List<'a>,
 }
 
 /// A link of a suffix chain, as [`Printer::expr`] prints it.
@@ -78,25 +163,15 @@ fn width(s: &str) -> usize {
     s.chars().count()
 }
 
-/// The width of the last line of `s`, starting at column `col` when `s` is one line. Columns
-/// only ever decide whether something fits in [`WIDTH`], so any past it is `WIDTH + 1`, and
-/// only that much of `s` is read (a long chain can make a very long line).
-fn end_col(col: usize, s: &str) -> usize {
-    let mut last = 0;
-    for c in s.chars().rev() {
-        if c == '\n' {
-            return last;
-        }
-        last += 1;
-        if last > WIDTH {
-            return WIDTH + 1;
-        }
-    }
-    (col + last).min(WIDTH + 1)
-}
-
-fn spaces(n: usize) -> String {
-    " ".repeat(n)
+/// The width of the last line of `s`. Columns only ever decide whether something fits in
+/// [`WIDTH`], so any past it is `WIDTH + 1`, and only that much of `s` is read (a long chain can
+/// make a very long line).
+fn end_col(s: &str) -> usize {
+    s.chars()
+        .rev()
+        .take(WIDTH + 1)
+        .take_while(|&c| c != '\n')
+        .count()
 }
 
 impl<'a> Printer<'a> {
@@ -106,12 +181,116 @@ impl<'a> Printer<'a> {
             comments,
             used: vec![false; comments.len()],
             failure: None,
-            reserve: 0,
+            out: String::new(),
+            todo: Vec::new(),
+            waiting: 0,
+            trials: Vec::new(),
         }
     }
 
     fn fail(&mut self, at: u32, why: &'static str) {
         self.failure.get_or_insert((at, why));
+    }
+
+    // ---- the walk -------------------------------------------------------------------------
+
+    /// Prints everything left to print, and returns the text.
+    fn run(&mut self) -> String {
+        self.todo.reverse();
+        while let Some(next) = self.todo.pop() {
+            self.waiting = self.todo.len();
+            let from = self.out.len();
+            self.print(next);
+            self.todo[self.waiting..].reverse();
+            self.settle_trial(from);
+            if self.out.len() > u32::MAX as usize {
+                self.fail(0, "a module this large (over 4 GiB when formatted)");
+                self.todo.clear();
+            }
+        }
+        self.waiting = 0;
+        std::mem::take(&mut self.out)
+    }
+
+    fn print(&mut self, next: Todo<'a>) {
+        match next {
+            Todo::Text(s) => self.out.push_str(&s),
+            Todo::Spaces(n) => self.out.extend(std::iter::repeat(' ').take(n)),
+            Todo::Stmt { s, ind } => self.stmt(s, ind),
+            Todo::Expr { e, ind, reserve } => self.start_expr(e, ind, reserve),
+            Todo::Block { b, ind } => self.start_block(b, ind),
+            Todo::Link { link, ind, reserve } => self.link(link, ind, reserve),
+            Todo::Operand {
+                op,
+                e,
+                ind,
+                reserve,
+                second,
+            } => self.operand(op, e, ind, reserve, second),
+            Todo::List(list) => self.start_list(list),
+            Todo::Seq(seq) => self.next_entry(seq),
+            Todo::TrialEnd => match self.trials.pop() {
+                // The last argument is on one line after all.
+                Some(trial) => self.abandon(trial),
+                None => self.say(")"),
+            },
+        }
+    }
+
+    /// Prints `next` after what the running method has said so far.
+    fn then(&mut self, next: Todo<'a>) {
+        self.todo.push(next);
+    }
+
+    fn say(&mut self, text: impl Into<Cow<'a, str>>) {
+        let text = text.into();
+        if self.todo.len() == self.waiting {
+            self.out.push_str(&text);
+        } else {
+            self.then(Todo::Text(text));
+        }
+    }
+
+    fn expr(&mut self, e: &'a Expr, ind: usize, reserve: usize) {
+        self.then(Todo::Expr { e, ind, reserve });
+    }
+
+    fn block(&mut self, b: &'a Block, ind: usize) {
+        self.then(Todo::Block { b, ind });
+    }
+
+    /// The column the output is at, or `WIDTH + 1` when it is past `WIDTH`. For a method that
+    /// has only said text so far.
+    fn col(&self) -> usize {
+        debug_assert_eq!(
+            self.todo.len(),
+            self.waiting,
+            "parts are still to be printed"
+        );
+        end_col(&self.out)
+    }
+
+    /// Once the line the trials are on is complete, which it is when there is a line break in
+    /// the output after `from`: when the line fits, all of them stand, and when it doesn't, the
+    /// innermost is abandoned, which makes the line shorter for the others.
+    fn settle_trial(&mut self, from: usize) {
+        if self.trials.is_empty() {
+            return;
+        }
+        let Some(line) = self.out.get(from..).and_then(|new| new.find('\n')) else {
+            return;
+        };
+        if end_col(&self.out[..from + line]) <= WIDTH {
+            self.trials.clear();
+        } else if let Some(trial) = self.trials.pop() {
+            self.abandon(trial);
+        }
+    }
+
+    fn abandon(&mut self, trial: Trial<'a>) {
+        self.out.truncate(trial.out);
+        self.todo.truncate(trial.todo);
+        self.todo.push(Todo::List(trial.instead));
     }
 
     /// The first comment the printer never placed.
@@ -177,7 +356,8 @@ impl<'a> Printer<'a> {
         if sort_uses {
             self.sort_use_runs(&mut placed);
         }
-        self.seq(&placed, 0, start, end)
+        self.seq(placed, 0, start, end);
+        self.run()
     }
 
     /// The module's top-level entries that overlap `from..to`, and the source region they
@@ -221,8 +401,9 @@ impl<'a> Printer<'a> {
                 self.used[i] = true;
             }
         }
-        let slice = &placed[first..=last];
-        let mut text = self.seq(slice, 0, start, end);
+        placed.truncate(last + 1);
+        self.seq(placed.split_off(first), 0, start, end);
+        let mut text = self.run();
         if text.ends_with('\n') {
             text.pop();
         }
@@ -270,84 +451,97 @@ impl<'a> Printer<'a> {
 
     /// `open`, with a comment that follows it on its line (`{ // why`). `at` is where `open`
     /// starts in the source.
-    fn opener(&mut self, open: &str, at: u32) -> String {
-        let mut out = open.to_owned();
+    fn opener(&mut self, open: &'static str, at: u32) {
+        self.say(open);
         let from = at as usize + open.len();
         let found = (0..self.comments.len())
             .find(|&i| !self.used[i] && self.comments[i].span.start as usize >= from);
         if let Some(i) = found {
             let gap = &self.src[from.min(self.src.len())..self.comments[i].span.start as usize];
             if gap.iter().all(|b| matches!(b, b' ' | b'\t')) {
-                out.push(' ');
-                out.push_str(self.comment_text(&self.comments[i]));
+                self.say(" ");
+                self.say(self.comment_text(&self.comments[i]));
                 self.used[i] = true;
             }
         }
-        out.push('\n');
-        out
+        self.say("\n");
     }
 
     /// Prints `entries` one per line at indentation `ind`, with the comments of
     /// `start..end` between them: each line ends in `\n`.
-    fn seq(&mut self, entries: &[Placed<'a>], ind: usize, start: u32, end: u32) -> String {
-        let pad = spaces(ind);
-        let mut out = String::new();
-        let mut last: Option<u32> = None;
-        for (n, p) in entries.iter().enumerate() {
-            for &(i, blank) in &p.lead {
-                if self.used[i] {
-                    continue;
-                }
-                if blank {
-                    out.push('\n');
-                }
-                out.push_str(&pad);
-                out.push_str(self.comment_text(&self.comments[i]));
-                out.push('\n');
-                self.used[i] = true;
+    fn seq(&mut self, entries: Vec<Placed<'a>>, ind: usize, start: u32, end: u32) {
+        self.then(Todo::Seq(Box::new(Seq {
+            after: entries.last().map_or(start, |p| p.span.end),
+            entries: entries.into_iter(),
+            ind,
+            end,
+            last: None,
+        })));
+    }
+
+    fn next_entry(&mut self, mut seq: Box<Seq<'a>>) {
+        let ind = seq.ind;
+        let Some(p) = seq.entries.next() else {
+            return self.last_comments(&seq);
+        };
+        for &(i, blank) in &p.lead {
+            if self.used[i] {
+                continue;
             }
-            if p.blank {
-                out.push('\n');
+            if blank {
+                self.say("\n");
             }
-            for &(i, _) in &p.lead {
-                self.used[i] = true;
-            }
-            if let Some(i) = p.trail {
-                self.used[i] = true;
-            }
-            out.push_str(&pad);
-            let body = self.el(
-                p.el,
-                ind,
-                self.separator(p.el, n + 1 == entries.len()).len(),
-            );
-            out.push_str(&body);
-            out.push_str(self.separator(p.el, n + 1 == entries.len()));
-            last = Some(p.span.end);
-            if let Some(i) = p.trail {
-                out.push(' ');
-                out.push_str(self.comment_text(&self.comments[i]));
-                last = Some(self.comments[i].span.end);
-            }
-            out.push('\n');
+            self.comment_line(i, ind);
         }
-        // Comments after the last entry; one inside an entry that its printing didn't place
-        // stays unplaced, and the module is refused.
-        let after = entries.last().map_or(start, |p| p.span.end);
+        if p.blank {
+            self.say("\n");
+        }
+        if let Some(i) = p.trail {
+            self.used[i] = true;
+        }
+        self.spaces(ind);
+        let separator = self.separator(p.el, seq.entries.len() == 0);
+        self.el(p.el, ind, separator.len());
+        self.say(separator);
+        seq.last = Some(p.span.end);
+        if let Some(i) = p.trail {
+            self.say(" ");
+            self.say(self.comment_text(&self.comments[i]));
+            seq.last = Some(self.comments[i].span.end);
+        }
+        self.say("\n");
+        self.then(Todo::Seq(seq));
+    }
+
+    /// The comments after the last entry of `seq`; one inside an entry that its printing
+    /// didn't place stays unplaced, and the module is refused.
+    fn last_comments(&mut self, seq: &Seq<'a>) {
+        let mut last = seq.last;
         for i in 0..self.comments.len() {
             let c = self.comments[i];
-            if !self.used[i] && c.span.start >= after && c.span.end <= end {
+            if !self.used[i] && c.span.start >= seq.after && c.span.end <= seq.end {
                 if last.is_some_and(|l| self.blank_between(l, c.span.start)) {
-                    out.push('\n');
+                    self.say("\n");
                 }
-                out.push_str(&pad);
-                out.push_str(self.comment_text(&c));
-                out.push('\n');
-                self.used[i] = true;
+                self.comment_line(i, seq.ind);
                 last = Some(c.span.end);
             }
         }
-        out
+    }
+
+    fn comment_line(&mut self, i: usize, ind: usize) {
+        self.spaces(ind);
+        self.say(self.comment_text(&self.comments[i]));
+        self.say("\n");
+        self.used[i] = true;
+    }
+
+    fn spaces(&mut self, n: usize) {
+        if self.todo.len() == self.waiting {
+            self.out.extend(std::iter::repeat(' ').take(n));
+        } else {
+            self.then(Todo::Spaces(n));
+        }
     }
 
     /// The comment after `from` on the same line, before `to`.
@@ -416,21 +610,18 @@ impl<'a> Printer<'a> {
     }
 
     /// The entry, leaving `reserve` columns for its separator.
-    fn el(&mut self, el: El<'a>, ind: usize, reserve: usize) -> String {
+    fn el(&mut self, el: El<'a>, ind: usize, reserve: usize) {
         match el {
             El::Stmt(s) => self.stmt(s, ind),
-            El::Tail(e) | El::Expr(e) => {
-                self.reserve = reserve;
-                self.expr(e, ind, ind)
-            }
-            El::Entry(entry) => self.entry(entry, ind, ind, reserve),
-            El::Field(f) => self.field_init(f, ind, ind, reserve),
-            El::FieldDecl(f) => self.field_decl(f),
+            El::Tail(e) | El::Expr(e) => self.expr(e, ind, reserve),
+            El::Entry(entry) => self.entry(entry, ind, reserve),
+            El::Field(f) => self.field_init(f, ind, reserve),
+            El::FieldDecl(f) => self.say(self.field_decl(f)),
             El::Variant(v) => self.variant(v, ind),
             El::Member(m) => self.item(m, ind),
             El::Arm(a) => self.arm(a, ind),
-            El::Param(p) => self.param(p),
-            El::UseName(n) => self.use_name(n),
+            El::Param(p) => self.say(self.param(p)),
+            El::UseName(n) => self.say(self.use_name(n)),
         }
     }
 
@@ -477,76 +668,65 @@ impl<'a> Printer<'a> {
 
     // ---- items ------------------------------------------------------------------------------
 
-    fn item(&mut self, item: &'a Item, ind: usize) -> String {
-        let mut out = String::new();
+    fn item(&mut self, item: &'a Item, ind: usize) {
         if item.is_pub {
-            out.push_str("pub ");
+            self.say("pub ");
         }
         match &item.kind {
             ItemKind::Fn(f) => {
-                out.push_str("fn ");
-                out.push_str(self.name(f.name));
-                out.push_str(&self.generics(&f.generics));
-                let head = out.clone();
-                out = self.signature(
-                    head,
-                    &f.sig,
-                    ind,
-                    item.span,
-                    f.body.as_ref().map(|b| b.span.start),
-                );
+                self.say("fn ");
+                self.say(self.name(f.name));
+                self.say(self.generics(&f.generics));
+                let body_at = f.body.as_ref().map(|b| b.span.start);
+                self.signature(&f.sig, ind, item.span, body_at);
                 match &f.body {
                     Some(body) => {
-                        out.push(' ');
-                        let b = self.block(body, ind);
-                        out.push_str(&b);
+                        self.say(" ");
+                        self.block(body, ind);
                     }
-                    None => out.push(';'),
+                    None => self.say(";"),
                 }
             }
             ItemKind::Struct(s) => {
-                out.push_str("struct ");
-                out.push_str(self.name(s.name));
-                out.push_str(&self.generics(&s.generics));
+                self.say("struct ");
+                self.say(self.name(s.name));
+                self.say(self.generics(&s.generics));
                 let els: Vec<El> = s.fields.iter().map(El::FieldDecl).collect();
-                let body = self.braced(&els, ind, item.span);
-                out.push(' ');
-                out.push_str(&body);
+                self.say(" ");
+                self.braced(&els, ind, item.span);
             }
             ItemKind::Enum(e) => {
-                out.push_str("enum ");
-                out.push_str(self.name(e.name));
-                out.push_str(&self.generics(&e.generics));
+                self.say("enum ");
+                self.say(self.name(e.name));
+                self.say(self.generics(&e.generics));
                 let els: Vec<El> = e.variants.iter().map(El::Variant).collect();
-                let body = self.braced(&els, ind, item.span);
-                out.push(' ');
-                out.push_str(&body);
+                self.say(" ");
+                self.braced(&els, ind, item.span);
             }
             ItemKind::Impl(i) => {
-                out.push_str("impl");
-                out.push_str(&self.generics(&i.generics));
-                out.push(' ');
-                out.push_str(self.name(i.target));
+                self.say("impl");
+                self.say(self.generics(&i.generics));
+                self.say(" ");
+                self.say(self.name(i.target));
                 if !i.target_args.is_empty() {
                     let args: Vec<String> = i.target_args.iter().map(|t| self.ty(t)).collect();
-                    out.push('<');
-                    out.push_str(&args.join(", "));
-                    out.push('>');
+                    self.say("<");
+                    self.say(args.join(", "));
+                    self.say(">");
                 }
                 let els: Vec<El> = i.members.iter().map(El::Member).collect();
-                let body = self.braced(&els, ind, item.span);
-                out.push(' ');
-                out.push_str(&body);
+                self.say(" ");
+                self.braced(&els, ind, item.span);
             }
             ItemKind::Use(u) => {
-                out.push_str("use ");
+                self.say("use ");
                 let path: Vec<&str> = u.path.iter().map(|n| self.name(*n)).collect();
-                out.push_str(&path.join("::"));
+                self.say(path.join("::"));
                 match &u.tail {
                     UseTail::Module { alias } => {
                         if let Some(a) = alias {
-                            out.push_str(" as ");
-                            out.push_str(self.name(*a));
+                            self.say(" as ");
+                            self.say(self.name(*a));
                         }
                     }
                     UseTail::Members(members) => {
@@ -556,80 +736,70 @@ impl<'a> Printer<'a> {
                         }
                         let flat: Vec<String> = els.iter().map(|m| self.use_name(m)).collect();
                         let one = format!("::{{{}}};", flat.join(", "));
-                        if !self.has_comment(item.span) && ind + width(&out) + width(&one) <= WIDTH
-                        {
-                            out.push_str(&one);
-                            return out;
+                        if !self.has_comment(item.span) && self.col() + width(&one) <= WIDTH {
+                            return self.say(one);
                         }
                         let els: Vec<El> = els.into_iter().map(El::UseName).collect();
                         let open = self.back_to(members[0].0.span.start, b'{');
-                        out.push_str("::");
-                        let opened = self.opener("{", open);
-                        out.push_str(&opened);
+                        self.say("::");
+                        self.opener("{", open);
                         let placed = self.place(&els, open, item.span.end);
-                        out.push_str(&self.seq(&placed, ind + INDENT, open, item.span.end));
-                        out.push_str(&spaces(ind));
-                        out.push_str("};");
-                        return out;
+                        self.seq(placed, ind + INDENT, open, item.span.end);
+                        self.spaces(ind);
+                        return self.say("};");
                     }
                 }
-                out.push(';');
+                self.say(";");
             }
             ItemKind::Const { name, ty, value } => {
-                out.push_str("const ");
-                out.push_str(self.name(*name));
+                self.say("const ");
+                self.say(self.name(*name));
                 if let Some(t) = ty {
-                    out.push_str(": ");
-                    out.push_str(&self.ty(t));
+                    self.say(": ");
+                    self.say(self.ty(t));
                 }
                 if let Some(v) = value {
-                    out.push_str(" = ");
-                    let col = ind + width(&out);
-                    self.reserve = 1;
-                    out.push_str(&self.expr(v, ind, col));
+                    self.say(" = ");
+                    self.expr(v, ind, 1);
                 }
-                out.push(';');
+                self.say(";");
             }
             ItemKind::TypeAlias { name, generics, ty } => {
-                out.push_str("type ");
-                out.push_str(self.name(*name));
-                out.push_str(&self.generics(generics));
-                out.push_str(" = ");
-                out.push_str(&self.ty(ty));
-                out.push(';');
+                self.say("type ");
+                self.say(self.name(*name));
+                self.say(self.generics(generics));
+                self.say(" = ");
+                self.say(self.ty(ty));
+                self.say(";");
             }
             ItemKind::Global { name, value } => {
-                out.push_str("global ");
-                out.push_str(self.name(*name));
-                out.push_str(" = ");
-                let col = ind + width(&out);
-                self.reserve = 1;
-                out.push_str(&self.expr(value, ind, col));
-                out.push(';');
+                self.say("global ");
+                self.say(self.name(*name));
+                self.say(" = ");
+                self.expr(value, ind, 1);
+                self.say(";");
             }
             ItemKind::Extern(names) => {
-                out.push_str("extern ");
+                self.say("extern ");
                 let names: Vec<&str> = names.iter().map(|n| self.name(*n)).collect();
-                out.push_str(&names.join(", "));
-                out.push(';');
+                self.say(names.join(", "));
+                self.say(";");
             }
             ItemKind::Error => self.fail(item.span.start, "a broken item"),
         }
-        out
     }
 
     /// `{ entries }` of a struct, enum or `impl`, one entry per line (`{}` when empty).
-    fn braced(&mut self, els: &[El<'a>], ind: usize, span: Span) -> String {
+    fn braced(&mut self, els: &[El<'a>], ind: usize, span: Span) {
         let open = self.brace_after(span);
         if els.is_empty() && !self.has_comment(Span::new(open, span.end)) {
-            return "{}".to_owned();
+            return self.say("{}");
         }
-        let mut out = self.opener("{", open);
+        self.opener("{", open);
         let placed = self.place(els, open, span.end);
-        out.push_str(&self.seq(&placed, ind + INDENT, open, span.end));
-        out.push_str(&spaces(ind));
-        out.push('}');
-        out
+        self.seq(placed, ind + INDENT, open, span.end);
+        self.spaces(ind);
+        self.say("}");
     }
 
     /// The offset of the first `{` of `span` that is a token (not in a comment or a type).
@@ -654,52 +824,41 @@ impl<'a> Printer<'a> {
         format!("<{}>", names.join(", "))
     }
 
-    /// `head(params) -> ret`, on one line when it fits with the ` {` after it, else one
-    /// parameter per line.
-    fn signature(
-        &mut self,
-        head: String,
-        sig: &'a FnSig,
-        ind: usize,
-        span: Span,
-        body: Option<u32>,
-    ) -> String {
+    /// `(params) -> ret`, on one line when it fits with the ` {` after it, else one parameter
+    /// per line.
+    fn signature(&mut self, sig: &'a FnSig, ind: usize, span: Span, body: Option<u32>) {
         let ret = sig
             .ret
             .as_ref()
             .map(|t| format!(" -> {}", self.ty(t)))
             .unwrap_or_default();
-        let params = self.param_strings(sig);
-        let flat = format!("{head}({}){ret}", params.join(", "));
+        let mut params = self.param_strings(sig);
+        let flat = format!("({}){ret}", params.join(", "));
         let params_end = body.unwrap_or(span.end);
         let open = self.paren_after(span.start);
         let inside = Span::new(open, params_end);
-        if ind + width(&flat) + 2 <= WIDTH && !self.has_comment(inside) {
-            return flat;
+        if self.col() + width(&flat) + 2 <= WIDTH && !self.has_comment(inside) {
+            return self.say(flat);
         }
-        let mut out = head;
-        let opened = self.opener("(", open);
-        out.push_str(&opened);
-        let pad = spaces(ind + INDENT);
+        self.opener("(", open);
         // `self` and the rest parameter aren't `Param`s; their comments go with the
         // neighbouring parameters.
         if sig.self_param.is_some() {
-            out.push_str(&pad);
-            out.push_str(&params[0]);
-            out.push_str(",\n");
+            self.spaces(ind + INDENT);
+            self.say(params.remove(0));
+            self.say(",\n");
         }
         let els: Vec<El> = sig.params.iter().map(El::Param).collect();
         let placed = self.place(&els, open, params_end);
-        out.push_str(&self.seq(&placed, ind + INDENT, open, params_end));
-        if let Some(rest) = params.last().filter(|_| sig.rest.is_some()) {
-            out.push_str(&pad);
-            out.push_str(rest);
-            out.push_str(",\n");
+        self.seq(placed, ind + INDENT, open, params_end);
+        if let Some(rest) = params.pop().filter(|_| sig.rest.is_some()) {
+            self.spaces(ind + INDENT);
+            self.say(rest);
+            self.say(",\n");
         }
-        out.push_str(&spaces(ind));
-        out.push(')');
-        out.push_str(&ret);
-        out
+        self.spaces(ind);
+        self.say(")");
+        self.say(ret);
     }
 
     fn paren_after(&self, at: u32) -> u32 {
@@ -756,21 +915,22 @@ impl<'a> Printer<'a> {
         s
     }
 
-    fn variant(&mut self, v: &'a Variant, ind: usize) -> String {
-        let name = self.name(v.name).to_owned();
+    fn variant(&mut self, v: &'a Variant, ind: usize) {
+        self.say(self.name(v.name));
         let Some(fields) = &v.fields else {
-            return name;
+            return;
         };
         if fields.is_empty() {
-            return format!("{name} {{}}");
+            return self.say(" {}");
         }
         let flat: Vec<String> = fields.iter().map(|f| self.field_decl(f)).collect();
-        let one = format!("{name} {{ {} }}", flat.join(", "));
-        if !self.has_comment(v.span) && ind + width(&one) < WIDTH {
-            return one;
+        let one = format!(" {{ {} }}", flat.join(", "));
+        if !self.has_comment(v.span) && self.col() + width(&one) < WIDTH {
+            return self.say(one);
         }
         let els: Vec<El> = fields.iter().map(El::FieldDecl).collect();
-        format!("{name} {}", self.braced(&els, ind, v.span))
+        self.say(" ");
+        self.braced(&els, ind, v.span);
     }
 
     fn use_name(&self, n: &'a (Name, Option<Name>)) -> String {
@@ -782,7 +942,7 @@ impl<'a> Printer<'a> {
 
     // ---- statements -------------------------------------------------------------------------
 
-    fn stmt(&mut self, s: &'a Stmt, ind: usize) -> String {
+    fn stmt(&mut self, s: &'a Stmt, ind: usize) {
         match &s.kind {
             StmtKind::Let {
                 scope,
@@ -790,102 +950,88 @@ impl<'a> Printer<'a> {
                 ty,
                 value,
             } => {
-                let mut out = "let ".to_owned();
-                if *scope {
-                    out.push_str("scope ");
-                }
-                out.push_str(&self.pat(pat));
+                self.say(if *scope { "let scope " } else { "let " });
+                self.say(self.pat(pat));
                 if let Some(t) = ty {
-                    out.push_str(": ");
-                    out.push_str(&self.ty(t));
+                    self.say(": ");
+                    self.say(self.ty(t));
                 }
                 if let Some(v) = value {
-                    out.push_str(" = ");
-                    let col = ind + width(&out);
-                    self.reserve = 1;
-                    out.push_str(&self.expr(v, ind, col));
+                    self.say(" = ");
+                    self.expr(v, ind, 1);
                 }
-                out.push(';');
-                out
+                self.say(";");
             }
+            StmtKind::Expr(e) if e.kind.is_block_like() => self.expr(e, ind, 0),
             StmtKind::Expr(e) => {
-                self.reserve = usize::from(!e.kind.is_block_like());
-                let mut out = self.expr(e, ind, ind);
-                if !e.kind.is_block_like() {
-                    out.push(';');
-                }
-                out
+                self.expr(e, ind, 1);
+                self.say(";");
             }
             StmtKind::Assign { targets, value } => {
-                let mut out = if targets.len() == 1 {
-                    self.expr(&targets[0], ind, ind)
+                if let [target] = &targets[..] {
+                    self.expr(target, ind, 0);
                 } else {
-                    let parts: Vec<String> =
-                        targets.iter().map(|t| self.expr(t, ind, ind)).collect();
-                    format!("({})", parts.join(", "))
-                };
-                out.push_str(" = ");
-                let col = end_col(ind, &out);
-                self.reserve = 1;
-                out.push_str(&self.expr(value, ind, col));
-                out.push(';');
-                out
+                    self.say("(");
+                    for (i, target) in targets.iter().enumerate() {
+                        if i > 0 {
+                            self.say(", ");
+                        }
+                        self.expr(target, ind, 0);
+                    }
+                    self.say(")");
+                }
+                self.say(" = ");
+                self.expr(value, ind, 1);
+                self.say(";");
             }
             StmtKind::CompoundAssign {
                 op, target, value, ..
             } => {
-                let mut out = self.expr(target, ind, ind);
-                out.push(' ');
-                out.push_str(op.as_str());
-                out.push_str("= ");
-                let col = end_col(ind, &out);
-                self.reserve = 1;
-                out.push_str(&self.expr(value, ind, col));
-                out.push(';');
-                out
+                self.expr(target, ind, 0);
+                self.say(" ");
+                self.say(op.as_str());
+                self.say("= ");
+                self.expr(value, ind, 1);
+                self.say(";");
             }
-            StmtKind::Scope(inner) => format!("scope {}", self.stmt(inner, ind)),
+            StmtKind::Scope(s) => {
+                self.say("scope ");
+                self.then(Todo::Stmt { s, ind });
+            }
             StmtKind::Item(item) => self.item(item, ind),
-            StmtKind::Error => {
-                self.fail(s.span.start, "a broken statement");
-                String::new()
-            }
+            StmtKind::Error => self.fail(s.span.start, "a broken statement"),
         }
     }
 
-    fn block(&mut self, b: &'a Block, ind: usize) -> String {
-        let els = block_els(b);
-        if els.is_empty() && !self.has_comment(b.span) {
-            return "{}".to_owned();
-        }
-        let mut out = self.opener("{", b.span.start);
-        let placed = self.place(&els, b.span.start, b.span.end);
-        out.push_str(&self.seq(&placed, ind + INDENT, b.span.start, b.span.end));
-        out.push_str(&spaces(ind));
-        out.push('}');
-        out
+    fn start_block(&mut self, b: &'a Block, ind: usize) {
+        self.start_list(List {
+            open: "{",
+            close: "}",
+            els: block_els(b),
+            ind,
+            span: b.span,
+        });
     }
 
     // ---- expressions ------------------------------------------------------------------------
 
-    /// `e` starting at column `col`, its later lines indented from `ind`.
-    /// Prints `e` starting at column `col`, one line if it fits.
+    /// Prints `e`, one line if it fits, its later lines indented from `ind`.
     ///
     /// Suffix chains (`a.b(c)[d]?`) are trees as deep as they are long, so they are printed in
     /// a loop: down the chain to the first link that fits on one line or prints another way,
     /// then back up, appending each link's suffix (on a line of its own in a method chain).
-    fn expr(&mut self, e: &'a Expr, ind: usize, col: usize) -> String {
-        let top_reserve = std::mem::take(&mut self.reserve);
+    fn start_expr(&mut self, e: &'a Expr, ind: usize, top_reserve: usize) {
+        let col = self.col();
         let mut links = Vec::new();
         let mut e = e;
         let mut reserve = top_reserve;
         // The method calls in the method chain from `e` down, when already counted.
         let mut calls = None;
-        let mut out = loop {
-            if let Some(flat) = self.flat(e) {
-                if col + width(&flat) + reserve <= WIDTH {
-                    break flat;
-                }
+        loop {
+            let room = WIDTH.checked_sub(col + reserve);
+            if let Some(flat) = room.and_then(|room| self.flat(e, room)) {
+                self.say(flat);
+                break;
             }
             match &e.kind {
                 ExprKind::MethodCall { .. } | ExprKind::Field { .. } | ExprKind::Try(_) => {
@@ -915,78 +1061,70 @@ impl<'a> Printer<'a> {
                     calls = None;
                     e = x;
                 }
-                _ => break self.unchained(e, ind, col, reserve),
+                _ => {
+                    self.unchained(e, ind, reserve);
+                    break;
+                }
             }
             reserve = 0;
-        };
-        let inner = ind + INDENT;
+        }
         for (i, link) in links.into_iter().enumerate().rev() {
             // Only the whole expression's last line has something after it.
             let reserve = if i == 0 { top_reserve } else { 0 };
-            match link {
-                Link::Chained(l) => match &l.kind {
-                    ExprKind::MethodCall {
-                        name,
-                        args,
-                        args_at,
-                        ..
-                    } => {
-                        out.push('\n');
-                        out.push_str(&spaces(inner));
-                        let head = format!(".{}", self.name(*name));
-                        let call =
-                            self.call_args(head, args, *args_at, l.span.end, inner, inner, reserve);
-                        out.push_str(&call);
-                    }
-                    ExprKind::Field { name, .. } => {
-                        out.push('\n');
-                        out.push_str(&spaces(inner));
-                        out.push('.');
-                        out.push_str(self.name(*name));
-                    }
-                    _ => out.push('?'),
-                },
-                Link::Inline(l) => match &l.kind {
-                    ExprKind::Call { args, args_at, .. } => {
-                        out = self.call_args(out, args, *args_at, l.span.end, ind, col, reserve);
-                    }
-                    ExprKind::MethodCall {
-                        name,
-                        args,
-                        args_at,
-                        ..
-                    } => {
-                        out.push('.');
-                        out.push_str(self.name(*name));
-                        out = self.call_args(out, args, *args_at, l.span.end, ind, col, reserve);
-                    }
-                    ExprKind::Field { name, .. } => {
-                        out.push('.');
-                        out.push_str(self.name(*name));
-                    }
-                    ExprKind::Path { name, .. } => {
-                        out.push_str("::");
-                        out.push_str(self.name(*name));
-                    }
-                    ExprKind::Index { key, .. } => {
-                        out.push('[');
-                        let c = end_col(col, &out);
-                        out.push_str(&self.expr(key, ind, c));
-                        out.push(']');
-                    }
-                    ExprKind::As { ty, optional, .. } => {
-                        out.push_str(if *optional { " as? " } else { " as " });
-                        out.push_str(&self.ty(ty));
-                    }
-                    _ => out.push('?'),
-                },
-            }
+            self.then(Todo::Link { link, ind, reserve });
         }
-        out
+    }
+
+    /// Appends a chain's `link` to what it applies to.
+    fn link(&mut self, link: Link<'a>, mut ind: usize, reserve: usize) {
+        let e = match link {
+            Link::Inline(e) => e,
+            Link::Chained(e) => {
+                if !matches!(e.kind, ExprKind::Try(_)) {
+                    ind += INDENT;
+                    self.say("\n");
+                    self.spaces(ind);
+                }
+                e
+            }
+        };
+        match &e.kind {
+            ExprKind::Call { args, args_at, .. } => {
+                self.call_args(args, *args_at, e.span.end, ind, reserve);
+            }
+            ExprKind::MethodCall {
+                name,
+                args,
+                args_at,
+                ..
+            } => {
+                self.say(".");
+                self.say(self.name(*name));
+                self.call_args(args, *args_at, e.span.end, ind, reserve);
+            }
+            ExprKind::Field { name, .. } => {
+                self.say(".");
+                self.say(self.name(*name));
+            }
+            ExprKind::Path { name, .. } => {
+                self.say("::");
+                self.say(self.name(*name));
+            }
+            ExprKind::Index { key, .. } => {
+                self.say("[");
+                self.expr(key, ind, 0);
+                self.say("]");
+            }
+            ExprKind::As { ty, optional, .. } => {
+                self.say(if *optional { " as? " } else { " as " });
+                self.say(self.ty(ty));
+            }
+            _ => self.say("?"),
+        }
     }
 
     /// Prints `e`, which isn't a suffix chain's link, when it doesn't fit on one line.
-    fn unchained(&mut self, e: &'a Expr, ind: usize, col: usize, reserve: usize) -> String {
+    fn unchained(&mut self, e: &'a Expr, ind: usize, reserve: usize) {
         match &e.kind {
             ExprKind::Call { .. }
             | ExprKind::MethodCall { .. }
@@ -994,81 +1132,79 @@ impl<'a> Printer<'a> {
             | ExprKind::Path { .. }
             | ExprKind::Index { .. }
             | ExprKind::As { .. }
-            | ExprKind::Try(_) => unreachable!("printed by `expr`"),
-            ExprKind::Closure(c) => self.closure(c, ind, col),
+            | ExprKind::Try(_) => unreachable!("printed by `start_expr`"),
+            ExprKind::Closure(c) => {
+                self.say(self.closure_params(&c.sig));
+                if let Some(ret) = &c.sig.ret {
+                    self.say(" -> ");
+                    self.say(self.ty(ret));
+                }
+                self.say(" ");
+                self.expr(&c.body, ind, 0);
+            }
             ExprKind::Array(items) => {
-                let els: Vec<El> = items.iter().map(El::Expr).collect();
-                self.list("[", "]", &els, ind, e.span)
+                let els = items.iter().map(El::Expr).collect();
+                self.list("[", "]", els, ind, e.span);
             }
             ExprKind::Map(entries) => {
-                let els: Vec<El> = entries.iter().map(El::Entry).collect();
-                self.list("#{", "}", &els, ind, e.span)
+                let els = entries.iter().map(El::Entry).collect();
+                self.list("#{", "}", els, ind, e.span);
             }
             ExprKind::StructLit { path, fields } => {
-                let mut out = self.expr(path, ind, col);
-                out.push(' ');
-                let els: Vec<El> = fields.iter().map(El::Field).collect();
+                self.expr(path, ind, 0);
+                self.say(" ");
+                let els = fields.iter().map(El::Field).collect();
                 let open = self.back_to_brace(path.span.end, e.span.end);
-                out.push_str(&self.list("{", "}", &els, ind, Span::new(open, e.span.end)));
-                out
+                self.list("{", "}", els, ind, Span::new(open, e.span.end));
             }
-            ExprKind::Binary { .. } => self.binary(e, ind, col, reserve),
+            ExprKind::Binary { .. } => self.binary(e, ind, reserve),
             ExprKind::Unary { op, expr } => {
-                let mut out = op.as_str().to_owned();
-                out.push_str(&self.expr(expr, ind, col + 1));
-                out
+                self.say(op.as_str());
+                self.expr(expr, ind, 0);
             }
-            ExprKind::Paren(inner) => format!("({})", self.expr(inner, ind, col + 1)),
+            ExprKind::Paren(inner) => {
+                self.say("(");
+                self.expr(inner, ind, 0);
+                self.say(")");
+            }
             ExprKind::Tuple(items) => {
-                let els: Vec<El> = items.iter().map(El::Expr).collect();
-                self.list("(", ")", &els, ind, e.span)
+                let els = items.iter().map(El::Expr).collect();
+                self.list("(", ")", els, ind, e.span);
             }
-            ExprKind::Spread(inner) => format!("...{}", self.expr(inner, ind, col + 3)),
+            ExprKind::Spread(inner) => {
+                self.say("...");
+                self.expr(inner, ind, 0);
+            }
             ExprKind::Range {
                 start,
                 end,
                 inclusive,
             } => {
-                let mut out = self.expr(start, ind, col);
-                out.push_str(if *inclusive { "..=" } else { ".." });
-                let c = end_col(col, &out);
-                out.push_str(&self.expr(end, ind, c));
-                out
+                self.expr(start, ind, 0);
+                self.say(if *inclusive { "..=" } else { ".." });
+                self.expr(end, ind, 0);
             }
-            ExprKind::If { .. } => self.if_expr(e, ind, col),
+            ExprKind::If { .. } => self.if_expr(e, ind),
             ExprKind::Match { scrutinee, arms } => {
-                let mut out = "match ".to_owned();
-                out.push_str(&self.expr(scrutinee, ind, col + 6));
+                self.say("match ");
+                self.expr(scrutinee, ind, 0);
+                self.say(" ");
+                let els = arms.iter().map(El::Arm).collect();
                 let open = self.back_to_brace(scrutinee.span.end, e.span.end);
-                let els: Vec<El> = arms.iter().map(El::Arm).collect();
-                if els.is_empty() && !self.has_comment(Span::new(open, e.span.end)) {
-                    out.push_str(" {}");
-                    return out;
-                }
-                out.push(' ');
-                let opened = self.opener("{", open);
-                out.push_str(&opened);
-                let placed = self.place(&els, open, e.span.end);
-                out.push_str(&self.seq(&placed, ind + INDENT, open, e.span.end));
-                out.push_str(&spaces(ind));
-                out.push('}');
-                out
+                self.list("{", "}", els, ind, Span::new(open, e.span.end));
             }
             ExprKind::Block(b) => self.block(b, ind),
             ExprKind::Loop { label, body } => {
-                let mut out = self.label(*label);
-                out.push_str("loop ");
-                out.push_str(&self.block(body, ind));
-                out
+                self.say(self.label(*label));
+                self.say("loop ");
+                self.block(body, ind);
             }
             ExprKind::While { label, cond, body } => {
-                let mut out = self.label(*label);
-                out.push_str("while ");
-                let c = col + width(&out);
-                out.push_str(&self.expr(cond, ind, c));
-                out.push(' ');
-                out.push_str(&self.block(body, ind));
-                out
+                self.say(self.label(*label));
+                self.say("while ");
+                self.expr(cond, ind, 0);
+                self.say(" ");
+                self.block(body, ind);
             }
             ExprKind::For {
                 label,
@@ -1076,46 +1212,37 @@ impl<'a> Printer<'a> {
                 iter,
                 body,
             } => {
-                let mut out = self.label(*label);
-                out.push_str("for ");
-                out.push_str(&self.pat(pat));
-                out.push_str(" in ");
-                let c = col + width(&out);
-                out.push_str(&self.expr(iter, ind, c));
-                out.push(' ');
-                out.push_str(&self.block(body, ind));
-                out
+                self.say(self.label(*label));
+                self.say("for ");
+                self.say(self.pat(pat));
+                self.say(" in ");
+                self.expr(iter, ind, 0);
+                self.say(" ");
+                self.block(body, ind);
             }
             ExprKind::Return(Some(v)) => {
-                self.reserve = reserve;
-                format!("return {}", self.expr(v, ind, col + 7))
+                self.say("return ");
+                self.expr(v, ind, reserve);
             }
             ExprKind::Break {
                 label,
                 value: Some(v),
             } => {
-                let mut out = "break".to_owned();
+                self.say("break ");
                 if let Some(l) = label {
-                    out.push(' ');
-                    out.push_str(&self.label_name(*l));
+                    self.say(self.label_name(*l));
+                    self.say(" ");
                 }
-                out.push(' ');
-                let c = col + width(&out);
-                out.push_str(&self.expr(v, ind, c));
-                out
+                self.expr(v, ind, 0);
             }
-            ExprKind::Error => {
-                self.fail(e.span.start, "a broken expression");
-                String::new()
-            }
+            ExprKind::Error => self.fail(e.span.start, "a broken expression"),
             // Leaves, and forms whose one-line text is all there is.
-            _ => match self.flat(e) {
-                Some(flat) => flat,
-                None => {
+            _ => {
+                if self.has_comment(e.span) {
                     self.fail(e.span.start, "a comment inside an expression");
-                    self.text(e.span).to_owned()
                 }
-            },
+                self.say(self.leaf(e));
+            }
         }
     }
 
@@ -1135,158 +1262,137 @@ impl<'a> Printer<'a> {
             && self.text(e.span).contains('\n')
     }
 
-    /// `head(args)`: on one line; or with every argument but the last on the line and the
-    /// last (a closure, a table, a `match`, a string over several lines, or a call that is
-    /// the only argument) broken from there; or one argument per line.
-    #[allow(clippy::too_many_arguments)]
-    fn call_args(
-        &mut self,
-        head: String,
-        args: &'a [Expr],
-        args_at: u32,
-        end: u32,
-        ind: usize,
-        col: usize,
-        reserve: usize,
-    ) -> String {
-        let at = end_col(col, &head);
+    /// `(args)`: on one line; or with every argument but the last on the line and the last (a
+    /// closure, a table, a `match`, a string over several lines, or a call that is the only
+    /// argument) broken from there ([`Trial`]); or one argument per line.
+    fn call_args(&mut self, args: &'a [Expr], args_at: u32, end: u32, ind: usize, reserve: usize) {
+        let col = self.col();
         let region = Span::new(args_at, end);
-        let flats: Option<Vec<String>> = if self.has_comment(region) {
-            None
-        } else {
-            args.iter().map(|a| self.flat(a)).collect()
+        let instead = List {
+            open: "(",
+            close: ")",
+            els: args.iter().map(El::Expr).collect(),
+            ind,
+            span: region,
         };
-        if let Some(flats) = &flats {
-            let one = format!("({})", flats.join(", "));
-            if at + width(&one) + reserve <= WIDTH {
-                return head + &one;
-            }
+        if self.has_comment(region) {
+            return self.start_list(instead);
         }
-        if let Some(last) = args.last() {
-            if (overflows(last)
+        let room = WIDTH.checked_sub(col + reserve + 2);
+        if let Some(flat) = room.and_then(|room| self.flat_list(args, room)) {
+            return self.say(format!("({flat})"));
+        }
+        if let Some((last, firsts)) = args.split_last() {
+            if overflows(last)
                 || self.multiline_string(last)
-                || (args.len() == 1 && matches!(last.kind, ExprKind::Call { .. })))
-                && !self.has_comment(region)
+                || (firsts.is_empty() && matches!(last.kind, ExprKind::Call { .. }))
             {
-                let firsts: Option<Vec<String>> = args[..args.len() - 1]
-                    .iter()
-                    .map(|a| self.flat(a))
-                    .collect();
-                if let Some(firsts) = firsts {
-                    let mut prefix = "(".to_owned();
-                    for f in &firsts {
-                        prefix.push_str(f);
-                        prefix.push_str(", ");
+                if let Some(mut firsts) = self.flat_list(firsts, WIDTH) {
+                    if !firsts.is_empty() {
+                        firsts.push_str(", ");
                     }
-                    let c = at + width(&prefix);
-                    if c < WIDTH {
-                        let saved = self.used.clone();
-                        self.reserve = reserve + 1;
-                        let tail = self.expr(last, ind, c);
-                        let first_line = tail.split('\n').next().unwrap_or("");
-                        if tail.contains('\n') && c + width(first_line) <= WIDTH {
-                            return head + &prefix + &tail + ")";
-                        }
-                        self.used = saved;
+                    if col + 1 + width(&firsts) < WIDTH {
+                        self.trials.push(Trial {
+                            out: self.out.len(),
+                            todo: self.waiting,
+                            instead,
+                        });
+                        self.say("(");
+                        self.say(firsts);
+                        self.expr(last, ind, reserve + 1);
+                        return self.then(Todo::TrialEnd);
                     }
                 }
             }
         }
-        let els: Vec<El> = args.iter().map(El::Expr).collect();
-        head + &self.list("(", ")", &els, ind, region)
+        self.start_list(instead);
     }
 
     /// `open entries close`, one entry per line (`open close` when empty).
-    fn list(&mut self, open: &str, close: &str, els: &[El<'a>], ind: usize, span: Span) -> String {
+    fn list(
+        &mut self,
+        open: &'static str,
+        close: &'static str,
+        els: Vec<El<'a>>,
+        ind: usize,
+        span: Span,
+    ) {
+        self.then(Todo::List(List {
+            open,
+            close,
+            els,
+            ind,
+            span,
+        }));
+    }
+
+    fn start_list(&mut self, list: List<'a>) {
+        let List {
+            open,
+            close,
+            els,
+            ind,
+            span,
+        } = list;
         if els.is_empty() && !self.has_comment(span) {
-            return format!("{open}{close}");
+            self.say(open);
+            return self.say(close);
         }
-        let mut out = self.opener(open, span.start);
-        let placed = self.place(els, span.start, span.end);
-        out.push_str(&self.seq(&placed, ind + INDENT, span.start, span.end));
-        out.push_str(&spaces(ind));
-        out.push_str(close);
-        out
+        self.opener(open, span.start);
+        let placed = self.place(&els, span.start, span.end);
+        self.seq(placed, ind + INDENT, span.start, span.end);
+        self.spaces(ind);
+        self.say(close);
     }
 
     /// An operator chain broken before each operator of the loosest kind in it.
-    fn binary(&mut self, e: &'a Expr, ind: usize, col: usize, reserve: usize) -> String {
+    fn binary(&mut self, e: &'a Expr, ind: usize, reserve: usize) {
         let ExprKind::Binary { op, .. } = &e.kind else {
             unreachable!()
         };
         let power = op.binding_power();
+        // The operators and their right sides, from the last.
         let mut operands = Vec::new();
-        let mut cur = e;
-        // `**` is right-associative: its chain runs down the right side.
-        loop {
-            match &cur.kind {
-                ExprKind::Binary { op, lhs, rhs, .. }
-                    if op.binding_power() == power && power.0 < power.1 =>
-                {
-                    operands.push((Some(*op), &**rhs));
-                    cur = lhs;
-                }
-                _ => break,
+        let mut first = e;
+        while let ExprKind::Binary { op, lhs, rhs, .. } = &first.kind {
+            // `**` is right-associative: its chain runs down the right side, so only the first
+            // operator is this one's.
+            let left = power.0 < power.1;
+            if op.binding_power() != power || !(left || operands.is_empty()) {
+                break;
             }
+            operands.push((*op, &**rhs));
+            first = lhs;
         }
-        operands.push((None, cur));
-        operands.reverse();
-        if operands.len() == 1 {
-            // `**`: a single break before the operator.
-            let ExprKind::Binary { op, lhs, rhs, .. } = &e.kind else {
-                unreachable!()
-            };
-            operands = vec![(None, &**lhs), (Some(*op), &**rhs)];
-        }
-        let inner = ind + INDENT;
-        let mut out = self.expr(operands[0].1, ind, col);
+        self.expr(first, ind, 0);
         let count = operands.len();
-        for (n, (op, operand)) in operands.iter().enumerate().skip(1) {
-            let op = op.expect("an operator").as_str();
-            if n + 1 == count {
-                self.reserve = reserve;
-            }
-            // `if c {\n..\n} else {\n..\n} * 2`: after a first operand that ends in a
-            // closing brace of its own, the rest stays on that line when it fits.
-            let closer = out.rsplit('\n').next().is_some_and(|l| l.trim() == "}");
-            if n == 1 && closer {
-                if let Some(flat) = self.flat(operand) {
-                    if end_col(col, &out)
-                        + op.len()
-                        + 2
-                        + width(&flat)
-                        + if n + 1 == count { reserve } else { 0 }
-                        <= WIDTH
-                    {
-                        self.reserve = 0;
-                        out.push(' ');
-                        out.push_str(op);
-                        out.push(' ');
-                        out.push_str(&flat);
-                        continue;
-                    }
-                }
-            }
-            out.push('\n');
-            out.push_str(&spaces(inner));
-            out.push_str(op);
-            out.push(' ');
-            let c = inner + op.len() + 1;
-            out.push_str(&self.expr(operand, inner, c));
+        for (i, (op, e)) in operands.into_iter().enumerate().rev() {
+            self.then(Todo::Operand {
+                op,
+                e,
+                ind,
+                reserve: if i == 0 { reserve } else { 0 },
+                second: i + 1 == count,
+            });
         }
-        out
     }
 
-    fn closure(&mut self, c: &'a Closure, ind: usize, col: usize) -> String {
-        let mut out = self.closure_params(&c.sig);
-        if let Some(ret) = &c.sig.ret {
-            out.push_str(" -> ");
-            out.push_str(&self.ty(ret));
+    fn operand(&mut self, op: BinOp, e: &'a Expr, ind: usize, reserve: usize, second: bool) {
+        // `if c {\n..\n} else {\n..\n} * 2`: after a first operand that ends in a closing
+        // brace of its own, the rest stays on that line when it fits.
+        let line = self.out.rsplit('\n').next();
+        if second && line.is_some_and(|l| l.trim() == "}") {
+            let taken = self.col() + op.as_str().len() + 2 + reserve;
+            let room = WIDTH.checked_sub(taken);
+            if let Some(flat) = room.and_then(|room| self.flat(e, room)) {
+                return self.say(format!(" {} {flat}", op.as_str()));
+            }
         }
-        out.push(' ');
-        let c2 = col + width(&out);
-        out.push_str(&self.expr(&c.body, ind, c2));
-        out
+        self.say("\n");
+        self.spaces(ind + INDENT);
+        self.say(op.as_str());
+        self.say(" ");
+        self.expr(e, ind + INDENT, reserve);
     }
 
     fn closure_params(&self, sig: &'a FnSig) -> String {
@@ -1300,86 +1406,61 @@ impl<'a> Printer<'a> {
 
     /// `if c { .. } else ..`. An `else if` chain nests to the right as deep as it is long, so
     /// its arms are printed in a loop.
-    fn if_expr(&mut self, e: &'a Expr, ind: usize, col: usize) -> String {
-        let mut out = String::new();
+    fn if_expr(&mut self, e: &'a Expr, ind: usize) {
         let mut arm = e;
         while let ExprKind::If { cond, then, else_ } = &arm.kind {
-            let c = end_col(col, &out);
-            out.push_str("if ");
-            out.push_str(&self.expr(cond, ind, c + 3));
-            out.push(' ');
-            out.push_str(&self.block(then, ind));
+            self.say("if ");
+            self.expr(cond, ind, 0);
+            self.say(" ");
+            self.block(then, ind);
             let Some(other) = else_ else {
-                break;
+                return;
             };
-            out.push_str(" else ");
-            match &other.kind {
-                ExprKind::If { .. } => {
-                    arm = other;
-                    continue;
-                }
-                ExprKind::Block(b) => out.push_str(&self.block(b, ind)),
-                _ => {
-                    let c = end_col(col, &out);
-                    out.push_str(&self.expr(other, ind, c));
-                }
-            }
-            break;
+            self.say(" else ");
+            arm = other;
         }
-        out
+        match &arm.kind {
+            ExprKind::Block(b) => self.block(b, ind),
+            _ => self.expr(arm, ind, 0),
+        }
     }
 
-    fn arm(&mut self, a: &'a Arm, ind: usize) -> String {
-        let mut out = self.pat(&a.pat);
+    fn arm(&mut self, a: &'a Arm, ind: usize) {
+        self.say(self.pat(&a.pat));
         if let Some(g) = &a.guard {
-            out.push_str(" if ");
-            let c = ind + width(&out);
-            out.push_str(&self.expr(g, ind, c));
+            self.say(" if ");
+            self.expr(g, ind, 0);
         }
-        out.push_str(" => ");
-        let c = end_col(ind, &out);
+        self.say(" => ");
         match &a.body.kind {
-            ExprKind::Block(b) => out.push_str(&self.block(b, ind)),
-            _ => out.push_str(&self.expr(&a.body, ind, c)),
+            ExprKind::Block(b) => self.block(b, ind),
+            _ => self.expr(&a.body, ind, 0),
         }
-        out
     }
 
-    fn entry(&mut self, entry: &'a MapEntry, ind: usize, col: usize, reserve: usize) -> String {
+    fn entry(&mut self, entry: &'a MapEntry, ind: usize, reserve: usize) {
         match entry {
-            MapEntry::Positional(e) => {
-                self.reserve = reserve;
-                self.expr(e, ind, col)
-            }
+            MapEntry::Positional(e) => self.expr(e, ind, reserve),
             MapEntry::Named(_, key, v) => {
-                let mut out = self.text(*key).to_owned();
-                out.push_str(": ");
-                let c = col + width(&out);
-                self.reserve = reserve;
-                out.push_str(&self.expr(v, ind, c));
-                out
+                self.say(self.text(*key));
+                self.say(": ");
+                self.expr(v, ind, reserve);
             }
             MapEntry::Keyed(k, v) => {
-                let mut out = "[".to_owned();
-                out.push_str(&self.expr(k, ind, col + 1));
-                out.push_str("]: ");
-                let c = end_col(col, &out);
-                self.reserve = reserve;
-                out.push_str(&self.expr(v, ind, c));
-                out
+                self.say("[");
+                self.expr(k, ind, 0);
+                self.say("]: ");
+                self.expr(v, ind, reserve);
             }
         }
     }
 
-    fn field_init(&mut self, f: &'a FieldInit, ind: usize, col: usize, reserve: usize) -> String {
-        let mut out = self.name(f.name).to_owned();
+    fn field_init(&mut self, f: &'a FieldInit, ind: usize, reserve: usize) {
+        self.say(self.name(f.name));
         if let Some(v) = &f.value {
-            out.push_str(": ");
-            let c = col + width(&out);
-            self.reserve = reserve;
-            out.push_str(&self.expr(v, ind, c));
+            self.say(": ");
+            self.expr(v, ind, reserve);
         }
-        out
     }
 
     fn label(&self, label: Option<Name>) -> String {
@@ -1398,161 +1479,146 @@ impl<'a> Printer<'a> {
         }
     }
 
-    /// `e` on one line, if it can be: no block bodies, no comments inside.
-    fn flat(&self, e: &'a Expr) -> Option<String> {
-        self.flat_in(e, WIDTH)
-    }
-
-    /// [`Printer::flat`], or `None` when `e` is a chain of more than `room` links, whose one
-    /// line, at least a column per link, is wider than any line. That keeps the walk down a
-    /// long chain short.
-    fn flat_in(&self, e: &'a Expr, room: usize) -> Option<String> {
-        let room = match e.chain_lhs() {
-            Some(_) => room.checked_sub(1)?,
-            None => room,
-        };
+    /// `e` on one line, if it can be (no block bodies, no comments inside) and is at most `room`
+    /// columns wide.
+    ///
+    /// This recurses, but every expression around another takes at least a column, so it goes
+    /// no deeper than `room`.
+    fn flat(&self, e: &'a Expr, room: usize) -> Option<String> {
+        // The room for each part of `e`.
+        let part = room.checked_sub(1)?;
         if self.has_comment(e.span) {
             return None;
         }
-        Some(match &e.kind {
-            ExprKind::Nil
-            | ExprKind::True
-            | ExprKind::False
-            | ExprKind::Int(_)
-            | ExprKind::Float(_)
-            | ExprKind::Str(_)
-            | ExprKind::Template(_)
-            | ExprKind::Name(_)
-            | ExprKind::SelfValue
-            | ExprKind::SelfType => self.text(e.span).to_owned(),
+        let text = match &e.kind {
             ExprKind::Path { base, name } => {
-                format!("{}::{}", self.flat_in(base, room)?, self.name(*name))
+                format!("{}::{}", self.flat(base, part)?, self.name(*name))
             }
             ExprKind::Field { obj, name } => {
-                format!("{}.{}", self.flat_in(obj, room)?, self.name(*name))
+                format!("{}.{}", self.flat(obj, part)?, self.name(*name))
             }
             ExprKind::Index { obj, key } => {
-                format!("{}[{}]", self.flat_in(obj, room)?, self.flat(key)?)
+                format!("{}[{}]", self.flat(obj, part)?, self.flat(key, part)?)
             }
-            ExprKind::Call { callee, args, .. } => {
-                format!("{}({})", self.flat_in(callee, room)?, self.flat_list(args)?)
-            }
+            ExprKind::Call { callee, args, .. } => format!(
+                "{}({})",
+                self.flat(callee, part)?,
+                self.flat_list(args, part)?
+            ),
             ExprKind::MethodCall {
                 obj, name, args, ..
-            } => {
-                format!(
-                    "{}.{}({})",
-                    self.flat_in(obj, room)?,
-                    self.name(*name),
-                    self.flat_list(args)?
-                )
-            }
+            } => format!(
+                "{}.{}({})",
+                self.flat(obj, part)?,
+                self.name(*name),
+                self.flat_list(args, part)?
+            ),
             ExprKind::Closure(c) => {
                 if c.sig.ret.is_some() || c.body.kind.is_block_like() {
                     return None;
                 }
-                format!("{} {}", self.closure_params(&c.sig), self.flat(&c.body)?)
+                format!(
+                    "{} {}",
+                    self.closure_params(&c.sig),
+                    self.flat(&c.body, part)?
+                )
             }
-            ExprKind::Array(items) => format!("[{}]", self.flat_list(items)?),
-            ExprKind::Map(entries) => {
-                if entries.is_empty() {
-                    return Some("#{}".to_owned());
-                }
-                let parts: Option<Vec<String>> =
-                    entries.iter().map(|en| self.flat_entry(en)).collect();
-                format!("#{{ {} }}", parts?.join(", "))
-            }
+            ExprKind::Array(items) => format!("[{}]", self.flat_list(items, part)?),
+            ExprKind::Map(entries) if entries.is_empty() => "#{}".to_owned(),
+            ExprKind::Map(entries) => format!(
+                "#{{ {} }}",
+                join_flat(entries, part, |entry, room| self.flat_entry(entry, room))?
+            ),
             ExprKind::StructLit { path, fields } => {
-                let path = self.flat(path)?;
+                let path = self.flat(path, part)?;
                 if fields.is_empty() {
-                    return Some(format!("{path} {{}}"));
+                    format!("{path} {{}}")
+                } else {
+                    let fields = join_flat(fields, part, |f, room| {
+                        let name = self.name(f.name);
+                        Some(match &f.value {
+                            Some(v) => format!("{name}: {}", self.flat(v, room)?),
+                            None => name.to_owned(),
+                        })
+                    })?;
+                    format!("{path} {{ {fields} }}")
                 }
-                let parts: Option<Vec<String>> = fields
-                    .iter()
-                    .map(|f| match &f.value {
-                        Some(v) => Some(format!("{}: {}", self.name(f.name), self.flat(v)?)),
-                        None => Some(self.name(f.name).to_owned()),
-                    })
-                    .collect();
-                format!("{path} {{ {} }}", parts?.join(", "))
             }
-            ExprKind::Binary { op, lhs, rhs, .. } => {
-                format!(
-                    "{} {} {}",
-                    self.flat_in(lhs, room)?,
-                    op.as_str(),
-                    self.flat(rhs)?
-                )
+            ExprKind::Binary { op, lhs, rhs, .. } => format!(
+                "{} {} {}",
+                self.flat(lhs, part)?,
+                op.as_str(),
+                self.flat(rhs, part)?
+            ),
+            ExprKind::Unary { op, expr } => {
+                format!("{}{}", op.as_str(), self.flat(expr, part)?)
             }
-            ExprKind::Unary { op, expr } => format!("{}{}", op.as_str(), self.flat(expr)?),
-            ExprKind::Paren(inner) => format!("({})", self.flat(inner)?),
-            ExprKind::As { expr, ty, optional } => {
-                format!(
-                    "{} as{} {}",
-                    self.flat_in(expr, room)?,
-                    if *optional { "?" } else { "" },
-                    self.ty(ty)
-                )
-            }
-            ExprKind::Tuple(items) => format!("({})", self.flat_list(items)?),
-            ExprKind::Spread(inner) => format!("...{}", self.flat(inner)?),
-            ExprKind::Try(inner) => format!("{}?", self.flat_in(inner, room)?),
+            ExprKind::Paren(inner) => format!("({})", self.flat(inner, part)?),
+            ExprKind::As { expr, ty, optional } => format!(
+                "{} as{} {}",
+                self.flat(expr, part)?,
+                if *optional { "?" } else { "" },
+                self.ty(ty)
+            ),
+            ExprKind::Tuple(items) => format!("({})", self.flat_list(items, part)?),
+            ExprKind::Spread(inner) => format!("...{}", self.flat(inner, part)?),
+            ExprKind::Try(inner) => format!("{}?", self.flat(inner, part)?),
             ExprKind::Range {
                 start,
                 end,
                 inclusive,
-            } => {
-                format!(
-                    "{}{}{}",
-                    self.flat(start)?,
-                    if *inclusive { "..=" } else { ".." },
-                    self.flat(end)?
-                )
-            }
+            } => format!(
+                "{}{}{}",
+                self.flat(start, part)?,
+                if *inclusive { "..=" } else { ".." },
+                self.flat(end, part)?
+            ),
             ExprKind::If { cond, then, else_ } => {
                 // rustfmt's short form: `if c { a } else { b }`, each branch one expression.
-                let other = else_.as_ref()?;
-                let ExprKind::Block(other) = &other.kind else {
+                let ExprKind::Block(other) = &else_.as_ref()?.kind else {
                     return None;
                 };
-                let a = self.short_branch(then)?;
-                let b = self.short_branch(other)?;
-                let s = format!("if {} {{ {a} }} else {{ {b} }}", self.flat(cond)?);
+                let part = part.min(SHORT_IF);
+                let a = self.short_branch(then, part)?;
+                let b = self.short_branch(other, part)?;
+                let s = format!("if {} {{ {a} }} else {{ {b} }}", self.flat(cond, part)?);
                 if width(&s) > SHORT_IF {
                     return None;
                 }
                 s
             }
-            ExprKind::Return(v) => match v {
-                Some(v) => format!("return {}", self.flat(v)?),
-                None => "return".to_owned(),
-            },
-            ExprKind::Break { label, value } => {
-                let mut s = "break".to_owned();
-                if let Some(l) = label {
-                    s.push(' ');
-                    s.push_str(&self.label_name(*l));
-                }
-                if let Some(v) = value {
-                    s.push(' ');
-                    s.push_str(&self.flat(v)?);
-                }
-                s
+            ExprKind::Return(Some(v)) => format!("return {}", self.flat(v, part)?),
+            ExprKind::Break {
+                label,
+                value: Some(v),
+            } => {
+                let label = label.map_or(String::new(), |l| format!("{} ", self.label_name(l)));
+                format!("break {label}{}", self.flat(v, part)?)
             }
-            ExprKind::Continue { label } => match label {
-                Some(l) => format!("continue {}", self.label_name(*l)),
-                None => "continue".to_owned(),
-            },
             ExprKind::Match { .. }
             | ExprKind::Block(_)
             | ExprKind::Loop { .. }
             | ExprKind::While { .. }
             | ExprKind::For { .. }
             | ExprKind::Error => return None,
-        })
+            _ => self.leaf(e),
+        };
+        (width(&text) <= room).then_some(text)
     }
 
-    fn short_branch(&self, b: &'a Block) -> Option<String> {
+    /// An expression with no parts to print: a name, a literal, `return` alone.
+    fn leaf(&self, e: &'a Expr) -> String {
+        match &e.kind {
+            ExprKind::Return(None) => "return".to_owned(),
+            ExprKind::Break { label: Some(l), .. } => format!("break {}", self.label_name(*l)),
+            ExprKind::Break { label: None, .. } => "break".to_owned(),
+            ExprKind::Continue { label: Some(l) } => format!("continue {}", self.label_name(*l)),
+            ExprKind::Continue { label: None } => "continue".to_owned(),
+            _ => self.text(e.span).to_owned(),
+        }
+    }
+
+    fn short_branch(&self, b: &'a Block, room: usize) -> Option<String> {
         if !b.stmts.is_empty() || self.has_comment(b.span) {
             return None;
         }
@@ -1560,19 +1626,20 @@ impl<'a> Printer<'a> {
         if tail.kind.is_block_like() {
             return None;
         }
-        self.flat(tail)
+        self.flat(tail, room)
     }
 
-    fn flat_list(&self, items: &'a [Expr]) -> Option<String> {
-        let parts: Option<Vec<String>> = items.iter().map(|e| self.flat(e)).collect();
-        Some(parts?.join(", "))
+    fn flat_list(&self, items: &'a [Expr], room: usize) -> Option<String> {
+        join_flat(items, room, |e, room| self.flat(e, room))
     }
 
-    fn flat_entry(&self, entry: &'a MapEntry) -> Option<String> {
+    fn flat_entry(&self, entry: &'a MapEntry, room: usize) -> Option<String> {
         Some(match entry {
-            MapEntry::Positional(e) => self.flat(e)?,
-            MapEntry::Named(_, key, v) => format!("{}: {}", self.text(*key), self.flat(v)?),
-            MapEntry::Keyed(k, v) => format!("[{}]: {}", self.flat(k)?, self.flat(v)?),
+            MapEntry::Positional(e) => self.flat(e, room)?,
+            MapEntry::Named(_, key, v) => format!("{}: {}", self.text(*key), self.flat(v, room)?),
+            MapEntry::Keyed(k, v) => {
+                format!("[{}]: {}", self.flat(k, room)?, self.flat(v, room)?)
+            }
         })
     }
 
@@ -1653,6 +1720,23 @@ impl<'a> Printer<'a> {
         }
         out
     }
+}
+
+/// The one-line forms of `items` with `, ` between them, if they are at most `room` columns
+/// wide.
+fn join_flat<'a, T>(
+    items: &'a [T],
+    room: usize,
+    flat: impl Fn(&'a T, usize) -> Option<String>,
+) -> Option<String> {
+    let mut out = String::new();
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&flat(item, room.checked_sub(width(&out))?)?);
+    }
+    (width(&out) <= room).then_some(out)
 }
 
 /// Whether a type's tokens `a` and `b` take a space between them.
