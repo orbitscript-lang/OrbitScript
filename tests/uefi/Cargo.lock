@@ -15,6 +15,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
+name = "cfg-if"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
+
+[[package]]
+name = "dlmalloc"
+version = "0.2.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ad5208a115eaba24916f7456929832e310a81518c641f93fee4f89aa93aa3675"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "windows-sys",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -137,6 +154,7 @@ dependencies = [
  "orbit",
  "orbit-std",
  "uefi",
+ "uefi-block-allocator",
  "uefi-std-entry",
 ]
 
@@ -265,6 +283,14 @@ dependencies = [
  "uefi-macros",
  "uefi-raw",
  "uguid",
+]
+
+[[package]]
+name = "uefi-block-allocator"
+version = "0.0.0"
+dependencies = [
+ "dlmalloc",
+ "uefi",
 ]
 
 [[package]]

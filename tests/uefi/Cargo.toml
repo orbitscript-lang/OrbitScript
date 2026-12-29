@@ -2,7 +2,7 @@
 # a workspace of its own: it builds only for UEFI, and the `uefi` crate needs
 # a newer Rust than the MSRV.
 [workspace]
-members = ["entry", "scripts", "test"]
+members = ["allocator", "entry", "scripts", "test"]
 
 [workspace.package]
 version = "0.0.0"
@@ -19,6 +19,7 @@ publish.workspace = true
 orbit = { path = "../../crates/orbit", default-features = false, features = ["debug"] }
 orbit-std = { path = "../../crates/orbit-std", default-features = false, features = ["json"] }
 uefi = { version = "0.42", features = ["alloc"] }
+uefi-block-allocator = { path = "allocator" }
 uefi-std-entry = { path = "entry" }
 
 [profile.release]

@@ -40,12 +40,35 @@ orbit_std::install(&mut iso, &orbit_std::Options::default())?;
 
 - **Stack.** The firmware promises 128 KiB, and going past the end is not caught. `native_stack_limit(64 << 10)` turns calls nested too deeply into a script error with room to spare. Compiling a script doesn't add to it, however deeply the source nests.
 - **Memory.** Set a limit. A script that passes it gets the error `not enough memory`; without one it can use up the machine's memory, which ends the program. An isolate takes about 700 KiB to begin with.
-- **Allocation speed.** `std` asks the firmware for every allocation, and its allocator is slow when there are many small ones. In QEMU, compiling 60,000 one-line scripts took 7 seconds, and 2 with an allocator that takes large blocks from the firmware and divides them itself. A configuration script won't notice. A program that runs large scripts can set such a `#[global_allocator]`.
 - **Random numbers.** Making an isolate asks `std` for a random hash seed, which comes from the firmware's random number protocol (`EFI_RNG_PROTOCOL`), or on x86_64 from the processor when the firmware has none. `std` panics on a machine with neither. For those, pass a number that differs on every boot to `Config::fixed_hash_seed`. A constant is only safe if the program runs no untrusted scripts or data: whoever knows the seed can make tables slow. `math.random` starts from the same seed and the clock, which on UEFI often counts whole seconds, so with a constant seed its numbers can be guessed or repeat. As on other systems, don't use it for secrets.
 - **Output.** `print` writes to the firmware's console. `Isolate::set_stdout` sends it elsewhere.
 - **Files.** A program that reads files through the `uefi` crate gives the bytes to `Chunk::new`.
 - **Before leaving boot services,** drop every isolate. The firmware's allocator, which holds the heap, is gone after `ExitBootServices`.
 - **Panics** can't be caught and end the program, so report errors from scripts (`orbit::Error`) rather than unwrapping them.
+
+## The allocator
+
+We recommend setting a global allocator. By default `std` passes every allocation to the firmware, whose allocator is made for programs that need few. That suits a scripting engine badly: OrbitScript makes many small allocations, for strings and tables and above all while compiling.
+
+Copy [`tests/uefi/allocator`](../tests/uefi/allocator/), a small crate that takes memory from the firmware 1 MiB or more at a time and divides it up with the [`dlmalloc`](https://crates.io/crates/dlmalloc) crate:
+
+```rust
+use uefi_block_allocator::BlockAllocator;
+
+#[global_allocator]
+static ALLOCATOR: BlockAllocator = BlockAllocator::new();
+```
+
+| In QEMU on x86_64 | Firmware's allocator | Block allocator |
+|---|---|---|
+| Compiling 60,000 one-line scripts | 7 s | 3 s |
+| The Lua suite's `constructs.lua`, which compiles about 400,000 programs | 136 s | 53 s |
+
+A short configuration script runs well either way.
+
+- It uses the `uefi` crate, and needs the entry point above, which gives that crate the system table before anything allocates.
+- It keeps most of what the program frees, to use again. A program that returns to the firmware calls `ALLOCATOR.release()` last, to give the empty blocks back. One that starts an operating system needn't.
+- Event callbacks may allocate. It holds them back while it works.
 
 ## The standard library
 

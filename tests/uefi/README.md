@@ -16,6 +16,8 @@ After the configuration it checks what differs from other systems: a heap whose 
 
 `entry/` is a small crate that lets a program use both `std` and the `uefi` crate. Its documentation explains why that takes an entry point of its own.
 
+`allocator/` is a global allocator that suits a scripting engine better than the firmware's. The boot test runs on it and checks it, with an event callback that allocates too. The standard tests below run on the firmware's allocator, so both are covered.
+
 ## The standard tests
 
 `cargo testkit uefi` runs as much of the repository's own tests in the firmware as can run there:
