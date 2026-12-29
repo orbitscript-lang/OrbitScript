@@ -75,6 +75,9 @@ const SHAPES: &[Shape] = &[
     ("logical operators", |n| {
         format!("let x = {}true{};", "true && (".repeat(n), ")".repeat(n))
     }),
+    ("scope statements", |n| {
+        format!("extern f; {}f();", "scope ".repeat(n))
+    }),
     ("scopes", |n| {
         format!("{}{}", "scope {".repeat(n), "}".repeat(n))
     }),

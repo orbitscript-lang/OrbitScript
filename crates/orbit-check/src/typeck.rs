@@ -258,35 +258,37 @@ impl<'a, 'b, 'c> Typer<'a, 'b, 'c> {
             return;
         }
         fn leaves<'e>(e: &'e ast::Expr, out: &mut Vec<&'e ast::Expr>) {
-            match &e.kind {
-                ExprKind::If { .. } => {
-                    // An `else if` chain is walked in a loop.
-                    let mut arm = Some(e);
-                    while let Some(e) = arm.take() {
-                        match &e.kind {
-                            ExprKind::If { then, else_, .. } => {
-                                if let Some(t) = &then.tail {
-                                    leaves(t, out);
+            crate::deep(|| {
+                match &e.kind {
+                    ExprKind::If { .. } => {
+                        // An `else if` chain is walked in a loop.
+                        let mut arm = Some(e);
+                        while let Some(e) = arm.take() {
+                            match &e.kind {
+                                ExprKind::If { then, else_, .. } => {
+                                    if let Some(t) = &then.tail {
+                                        leaves(t, out);
+                                    }
+                                    arm = else_.as_deref();
                                 }
-                                arm = else_.as_deref();
+                                _ => leaves(e, out),
                             }
-                            _ => leaves(e, out),
                         }
                     }
-                }
-                ExprKind::Match { arms, .. } => {
-                    for a in arms {
-                        leaves(&a.body, out);
+                    ExprKind::Match { arms, .. } => {
+                        for a in arms {
+                            leaves(&a.body, out);
+                        }
                     }
-                }
-                ExprKind::Block(b) => {
-                    if let Some(t) = &b.tail {
-                        leaves(t, out);
+                    ExprKind::Block(b) => {
+                        if let Some(t) = &b.tail {
+                            leaves(t, out);
+                        }
                     }
+                    ExprKind::Paren(inner) => leaves(inner, out),
+                    _ => out.push(e),
                 }
-                ExprKind::Paren(inner) => leaves(inner, out),
-                _ => out.push(e),
-            }
+            })
         }
         let mut found = Vec::new();
         if e.kind.is_block_like() {
@@ -312,24 +314,26 @@ impl<'a, 'b, 'c> Typer<'a, 'b, 'c> {
     // ---- symbol types -------------------------------------------------------------------------
 
     fn sym_type(&mut self, id: SymbolId) -> TypeId {
-        let any = self.types.any;
-        if id.file != self.syms.file {
-            return self
-                .syms
-                .module_of(id.file)
-                .and_then(|m| m.sym_types.get(&id.index).copied())
-                .unwrap_or(any);
-        }
-        if let Some(&t) = self.sym_types.get(&id.index) {
-            return t;
-        }
-        if !self.in_progress.insert(id.index) {
-            return any;
-        }
-        let t = self.compute(id);
-        self.in_progress.remove(&id.index);
-        self.sym_types.insert(id.index, t);
-        t
+        crate::deep(|| {
+            let any = self.types.any;
+            if id.file != self.syms.file {
+                return self
+                    .syms
+                    .module_of(id.file)
+                    .and_then(|m| m.sym_types.get(&id.index).copied())
+                    .unwrap_or(any);
+            }
+            if let Some(&t) = self.sym_types.get(&id.index) {
+                return t;
+            }
+            if !self.in_progress.insert(id.index) {
+                return any;
+            }
+            let t = self.compute(id);
+            self.in_progress.remove(&id.index);
+            self.sym_types.insert(id.index, t);
+            t
+        })
     }
 
     fn compute(&mut self, id: SymbolId) -> TypeId {
@@ -888,7 +892,7 @@ impl<'a, 'b, 'c> Typer<'a, 'b, 'c> {
     }
 
     fn stmt(&mut self, s: &'a ast::Stmt) {
-        match &s.kind {
+        crate::deep(|| match &s.kind {
             StmtKind::Error => {}
             StmtKind::Let { pat, ty, value, .. } => self.let_stmt(pat, ty.as_ref(), value.as_ref()),
             StmtKind::Expr(e) => {
@@ -906,7 +910,7 @@ impl<'a, 'b, 'c> Typer<'a, 'b, 'c> {
             }
             StmtKind::Scope(inner) => self.stmt(inner),
             StmtKind::Item(item) => self.item(item),
-        }
+        })
     }
 
     fn let_stmt(
@@ -998,46 +1002,48 @@ impl<'a, 'b, 'c> Typer<'a, 'b, 'c> {
 
     /// The type a target accepts (`None` when anything goes), checking the target's object.
     fn target_type(&mut self, target: &'a ast::Expr) -> Option<TypeId> {
-        match &target.kind {
-            ExprKind::Name(_) => {
-                let id = self.syms.ref_at(target.span)?;
-                if id.file != self.syms.file {
-                    return None;
-                }
-                let defs = self.defs;
-                match defs.defs.get(&id.index)? {
-                    Def::Let { ty: Some(_), .. } | Def::Param { ty: Some(_), .. } => {
-                        Some(self.sym_type(id))
+        crate::deep(|| {
+            match &target.kind {
+                ExprKind::Name(_) => {
+                    let id = self.syms.ref_at(target.span)?;
+                    if id.file != self.syms.file {
+                        return None;
                     }
-                    _ => None,
-                }
-            }
-            ExprKind::Field { obj, name } => {
-                let ot = self.expr(obj, None);
-                let ot = self.non_nil_or_report(ot, obj);
-                let text = self.text(name.sym);
-                self.field_write_type(ot, &text, name.span)
-            }
-            ExprKind::Index { obj, key } => {
-                let ot = self.expr(obj, None);
-                let kt = self.expr(key, None);
-                let ot = self.non_nil_or_report(ot, obj);
-                // Writing `nil` removes the element (`t[#t] = nil` pops).
-                match self.types.get(ot).clone() {
-                    Ty::Array(t) => Some(self.types.optional(t)),
-                    Ty::Map(k, v) => {
-                        self.expect(kt, k, key.span, Some("the map key".into()));
-                        Some(self.types.optional(v))
+                    let defs = self.defs;
+                    match defs.defs.get(&id.index)? {
+                        Def::Let { ty: Some(_), .. } | Def::Param { ty: Some(_), .. } => {
+                            Some(self.sym_type(id))
+                        }
+                        _ => None,
                     }
-                    _ => None,
+                }
+                ExprKind::Field { obj, name } => {
+                    let ot = self.expr(obj, None);
+                    let ot = self.non_nil_or_report(ot, obj);
+                    let text = self.text(name.sym);
+                    self.field_write_type(ot, &text, name.span)
+                }
+                ExprKind::Index { obj, key } => {
+                    let ot = self.expr(obj, None);
+                    let kt = self.expr(key, None);
+                    let ot = self.non_nil_or_report(ot, obj);
+                    // Writing `nil` removes the element (`t[#t] = nil` pops).
+                    match self.types.get(ot).clone() {
+                        Ty::Array(t) => Some(self.types.optional(t)),
+                        Ty::Map(k, v) => {
+                            self.expect(kt, k, key.span, Some("the map key".into()));
+                            Some(self.types.optional(v))
+                        }
+                        _ => None,
+                    }
+                }
+                ExprKind::Paren(e) => self.target_type(e),
+                _ => {
+                    self.expr(target, None);
+                    None
                 }
             }
-            ExprKind::Paren(e) => self.target_type(e),
-            _ => {
-                self.expr(target, None);
-                None
-            }
-        }
+        })
     }
 
     fn field_write_type(&mut self, ot: TypeId, text: &str, span: Span) -> Option<TypeId> {
@@ -1098,7 +1104,7 @@ impl<'a, 'b, 'c> Typer<'a, 'b, 'c> {
     }
 
     fn item(&mut self, item: &'a ast::Item) {
-        match &item.kind {
+        crate::deep(|| match &item.kind {
             ItemKind::Fn(f) => {
                 self.fn_item(f);
                 if item.is_pub {
@@ -1121,7 +1127,7 @@ impl<'a, 'b, 'c> Typer<'a, 'b, 'c> {
                 self.report.record(name.span, t);
             }
             _ => {}
-        }
+        })
     }
 
     fn const_item(
@@ -1157,20 +1163,22 @@ impl<'a, 'b, 'c> Typer<'a, 'b, 'c> {
     /// `a.b(c)[d]`) are trees as deep as they are long, so a long one is typed innermost link
     /// first, each link taking the one below it ready-typed.
     fn expr(&mut self, e: &'a ast::Expr, expected: Option<TypeId>) -> TypeId {
-        if let Some(rs) = self.take_ready(e) {
-            return self.first(&rs);
-        }
-        self.type_chain_below(e);
-        let t = self.expr_inner(e, expected);
-        if !e.kind.is_block_like()
-            && !matches!(
-                e.kind,
-                ExprKind::Return(_) | ExprKind::Break { .. } | ExprKind::Continue { .. }
-            )
-        {
-            self.report.record(e.span, t);
-        }
-        t
+        crate::deep(|| {
+            if let Some(rs) = self.take_ready(e) {
+                return self.first(&rs);
+            }
+            self.type_chain_below(e);
+            let t = self.expr_inner(e, expected);
+            if !e.kind.is_block_like()
+                && !matches!(
+                    e.kind,
+                    ExprKind::Return(_) | ExprKind::Break { .. } | ExprKind::Continue { .. }
+                )
+            {
+                self.report.record(e.span, t);
+            }
+            t
+        })
     }
 
     /// The results of `e` if it is the chain link typed ahead.
@@ -1217,28 +1225,30 @@ impl<'a, 'b, 'c> Typer<'a, 'b, 'c> {
 
     /// All the values of `e`: a call's results, a tuple's items, a spread.
     fn expr_multi(&mut self, e: &'a ast::Expr, expected: Option<TypeId>) -> Results {
-        if let Some(rs) = self.take_ready(e) {
-            return rs;
-        }
-        match &e.kind {
-            ExprKind::Call { .. } | ExprKind::MethodCall { .. } => {
-                let rs = self.call_expr(e, expected);
-                let first = self.first(&rs);
-                self.report.record(e.span, first);
-                rs
+        crate::deep(|| {
+            if let Some(rs) = self.take_ready(e) {
+                return rs;
             }
-            ExprKind::Tuple(items) => Some(items.iter().map(|i| self.expr(i, None)).collect()),
-            ExprKind::Spread(inner) => match inner.kind {
+            match &e.kind {
                 ExprKind::Call { .. } | ExprKind::MethodCall { .. } => {
-                    self.expr_multi(inner, expected)
+                    let rs = self.call_expr(e, expected);
+                    let first = self.first(&rs);
+                    self.report.record(e.span, first);
+                    rs
                 }
-                _ => {
-                    self.expr(inner, None);
-                    None
-                }
-            },
-            _ => Some(vec![self.expr(e, expected)]),
-        }
+                ExprKind::Tuple(items) => Some(items.iter().map(|i| self.expr(i, None)).collect()),
+                ExprKind::Spread(inner) => match inner.kind {
+                    ExprKind::Call { .. } | ExprKind::MethodCall { .. } => {
+                        self.expr_multi(inner, expected)
+                    }
+                    _ => {
+                        self.expr(inner, None);
+                        None
+                    }
+                },
+                _ => Some(vec![self.expr(e, expected)]),
+            }
+        })
     }
 
     fn first(&self, rs: &Results) -> TypeId {
@@ -2400,95 +2410,97 @@ impl<'a, 'b, 'c> Typer<'a, 'b, 'c> {
     /// Checks a condition; returns its type and the narrowing where it is true and where false.
     /// `self.env` is left as it was.
     fn cond(&mut self, e: &'a ast::Expr) -> (TypeId, Env, Env) {
-        let bool_ = self.types.bool;
-        match &e.kind {
-            ExprKind::Paren(inner) => {
-                let r = self.cond(inner);
-                self.report.record(e.span, r.0);
-                r
-            }
-            ExprKind::Unary {
-                op: UnOp::Not,
-                expr,
-            } => {
-                let (_, yes, no) = self.cond(expr);
-                self.report.record(e.span, bool_);
-                (bool_, no, yes)
-            }
-            ExprKind::Binary {
-                op: BinOp::And | BinOp::Or,
-                ..
-            } => {
-                // A chain of `&&` and `||` is a tree as deep as it is long, so it's walked
-                // in a loop, innermost operator first. Each right operand starts from the
-                // narrowing its left operand gives.
-                let mut links = Vec::new();
-                let mut base = e;
-                while let ExprKind::Binary {
-                    op: op @ (BinOp::And | BinOp::Or),
+        crate::deep(|| {
+            let bool_ = self.types.bool;
+            match &e.kind {
+                ExprKind::Paren(inner) => {
+                    let r = self.cond(inner);
+                    self.report.record(e.span, r.0);
+                    r
+                }
+                ExprKind::Unary {
+                    op: UnOp::Not,
+                    expr,
+                } => {
+                    let (_, yes, no) = self.cond(expr);
+                    self.report.record(e.span, bool_);
+                    (bool_, no, yes)
+                }
+                ExprKind::Binary {
+                    op: BinOp::And | BinOp::Or,
+                    ..
+                } => {
+                    // A chain of `&&` and `||` is a tree as deep as it is long, so it's walked
+                    // in a loop, innermost operator first. Each right operand starts from the
+                    // narrowing its left operand gives.
+                    let mut links = Vec::new();
+                    let mut base = e;
+                    while let ExprKind::Binary {
+                        op: op @ (BinOp::And | BinOp::Or),
+                        lhs,
+                        rhs,
+                        ..
+                    } = &base.kind
+                    {
+                        links.push((base.span, *op == BinOp::And, &**rhs));
+                        base = lhs;
+                    }
+                    let start = self.env.clone();
+                    let (mut lt, mut l_yes, mut l_no) = self.cond(base);
+                    for (span, and, rhs) in links.into_iter().rev() {
+                        self.env = if and { l_yes.clone() } else { l_no.clone() };
+                        let (rt, r_yes, r_no) = self.cond(rhs);
+                        self.env = start.clone();
+                        let t = match (and, falsy_part(self.types, lt)) {
+                            (true, Some(f)) => self.types.union(&[f, rt]),
+                            (true, None) => rt,
+                            (false, Some(_)) => {
+                                let truthy = self.types.non_nil(lt);
+                                self.types.union(&[truthy, rt])
+                            }
+                            (false, None) => lt,
+                        };
+                        self.report.record(span, t);
+                        lt = t;
+                        if and {
+                            l_no = Env::merge(l_no, r_no, self.types);
+                            l_yes = r_yes;
+                        } else {
+                            l_yes = Env::merge(l_yes, r_yes, self.types);
+                            l_no = r_no;
+                        }
+                    }
+                    (lt, l_yes, l_no)
+                }
+                ExprKind::Binary {
+                    op: op @ (BinOp::Eq | BinOp::Ne),
                     lhs,
                     rhs,
                     ..
-                } = &base.kind
-                {
-                    links.push((base.span, *op == BinOp::And, &**rhs));
-                    base = lhs;
-                }
-                let start = self.env.clone();
-                let (mut lt, mut l_yes, mut l_no) = self.cond(base);
-                for (span, and, rhs) in links.into_iter().rev() {
-                    self.env = if and { l_yes.clone() } else { l_no.clone() };
-                    let (rt, r_yes, r_no) = self.cond(rhs);
-                    self.env = start.clone();
-                    let t = match (and, falsy_part(self.types, lt)) {
-                        (true, Some(f)) => self.types.union(&[f, rt]),
-                        (true, None) => rt,
-                        (false, Some(_)) => {
-                            let truthy = self.types.non_nil(lt);
-                            self.types.union(&[truthy, rt])
-                        }
-                        (false, None) => lt,
-                    };
-                    self.report.record(span, t);
-                    lt = t;
-                    if and {
-                        l_no = Env::merge(l_no, r_no, self.types);
-                        l_yes = r_yes;
+                } => {
+                    let t = self.expr(e, None);
+                    let (yes, no) = self.eq_narrow(lhs, rhs);
+                    if *op == BinOp::Eq {
+                        (t, yes, no)
                     } else {
-                        l_yes = Env::merge(l_yes, r_yes, self.types);
-                        l_no = r_no;
+                        (t, no, yes)
                     }
                 }
-                (lt, l_yes, l_no)
-            }
-            ExprKind::Binary {
-                op: op @ (BinOp::Eq | BinOp::Ne),
-                lhs,
-                rhs,
-                ..
-            } => {
-                let t = self.expr(e, None);
-                let (yes, no) = self.eq_narrow(lhs, rhs);
-                if *op == BinOp::Eq {
+                _ => {
+                    let t = self.expr(e, None);
+                    let mut yes = self.env.clone();
+                    let mut no = self.env.clone();
+                    if let Some(k) = self.key_of(e) {
+                        let truthy = self.types.non_nil(t);
+                        yes.insert(k.clone(), truthy);
+                        if let Some(f) = falsy_part(self.types, t) {
+                            no.insert(k, f);
+                        }
+                    }
                     (t, yes, no)
-                } else {
-                    (t, no, yes)
                 }
             }
-            _ => {
-                let t = self.expr(e, None);
-                let mut yes = self.env.clone();
-                let mut no = self.env.clone();
-                if let Some(k) = self.key_of(e) {
-                    let truthy = self.types.non_nil(t);
-                    yes.insert(k.clone(), truthy);
-                    if let Some(f) = falsy_part(self.types, t) {
-                        no.insert(k, f);
-                    }
-                }
-                (t, yes, no)
-            }
-        }
+        })
     }
 
     /// The current (narrowed) type of the path `k`, which is `e`.
@@ -2860,40 +2872,46 @@ impl<'a, 'b, 'c> Typer<'a, 'b, 'c> {
     // ---- control flow -------------------------------------------------------------------------
 
     fn block_diverges(&self, b: &ast::Block) -> bool {
-        b.stmts
-            .iter()
-            .any(|s| matches!(&s.kind, StmtKind::Expr(e) if self.expr_diverges(e)))
-            || b.tail.as_ref().is_some_and(|t| self.expr_diverges(t))
+        crate::deep(|| {
+            b.stmts
+                .iter()
+                .any(|s| matches!(&s.kind, StmtKind::Expr(e) if self.expr_diverges(e)))
+                || b.tail.as_ref().is_some_and(|t| self.expr_diverges(t))
+        })
     }
 
     /// Whether control never continues after `e` (`return`, `break`, `error(...)`, ...).
     fn expr_diverges(&self, e: &ast::Expr) -> bool {
-        let mut e = e;
-        // An `else if` chain is walked in a loop.
-        while let ExprKind::If {
-            then,
-            else_: Some(else_),
-            ..
-        } = &e.kind
-        {
-            if !self.block_diverges(then) {
-                return false;
+        crate::deep(|| {
+            let mut e = e;
+            // An `else if` chain is walked in a loop.
+            while let ExprKind::If {
+                then,
+                else_: Some(else_),
+                ..
+            } = &e.kind
+            {
+                if !self.block_diverges(then) {
+                    return false;
+                }
+                e = else_;
             }
-            e = else_;
-        }
-        match &e.kind {
-            ExprKind::Return(_) | ExprKind::Break { .. } | ExprKind::Continue { .. } => true,
-            ExprKind::Call { callee, .. } => {
-                self.is_prelude(callee, "error") || self.is_prelude(callee, "panic")
+            match &e.kind {
+                ExprKind::Return(_) | ExprKind::Break { .. } | ExprKind::Continue { .. } => true,
+                ExprKind::Call { callee, .. } => {
+                    self.is_prelude(callee, "error") || self.is_prelude(callee, "panic")
+                }
+                ExprKind::Block(b) => self.block_diverges(b),
+                ExprKind::Match { arms, .. } => {
+                    !arms.is_empty() && arms.iter().all(|a| self.expr_diverges(&a.body))
+                }
+                ExprKind::Loop { label, body } => {
+                    !contains_break(body, label.as_ref().map(|l| l.sym))
+                }
+                ExprKind::Paren(e) => self.expr_diverges(e),
+                _ => false,
             }
-            ExprKind::Block(b) => self.block_diverges(b),
-            ExprKind::Match { arms, .. } => {
-                !arms.is_empty() && arms.iter().all(|a| self.expr_diverges(&a.body))
-            }
-            ExprKind::Loop { label, body } => !contains_break(body, label.as_ref().map(|l| l.sym)),
-            ExprKind::Paren(e) => self.expr_diverges(e),
-            _ => false,
-        }
+        })
     }
 }
 

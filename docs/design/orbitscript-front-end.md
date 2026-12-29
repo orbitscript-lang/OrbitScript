@@ -38,7 +38,8 @@ self.expr(move |p, cond| {
 `src/parser/walk.rs` has the loop and the rules. Lowering (`src/lower/walk.rs`) and `orbit-compiler` (`src/walk.rs`) work the same way.
 
 - **Patterns are the exception.** They are parsed and lowered recursively, up to 32 levels, because the code for a nested pattern grows with the square of its depth.
-- **The checker sets a limit** (`ParseOptions::max_depth`): it recurses over the tree, so it accepts only what fits a 2 MiB stack in a debug build. Going past it ends the parse, even with recovery.
+- **The checker recurses, with no limit either.** Its functions work out a type from the types of the parts, which is hard to read as a loop. So its recursive functions run through `deep` (`orbit-check/src/lib.rs`), which switches to a new stack from the heap, with the `stacker` crate, when little of the native one is left.
+- **A tool can set a limit** (`ParseOptions::max_depth`), as `orbitc --hir` does. Going past it ends the parse, even with recovery.
 
 Precedence, low to high, is Rust's table with OrbitScript's additions: `||`, `&&`, comparisons, `|`, `^`, `&`, `<<` `>>`, `+` `-` `~`, `*` `/` `\` `%`, prefix `-` `!` `~` `#`, `**` (right-associative), then postfix calls, fields, indexing and `?`.
 

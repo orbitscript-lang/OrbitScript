@@ -307,37 +307,38 @@ impl<'a> Recorder<'a> {
 
     /// Resolves the names in a type annotation (when the parse built type trees).
     fn type_names(&mut self, t: &ast::Type, names: &dyn TypeNames<Res>) {
-        let Some(kind) = &t.kind else { return };
-        match &**kind {
-            TypeKind::Path { segments, args } => {
-                self.type_path(segments, names);
-                for a in args {
-                    self.type_names(a, names);
+        crate::deep(|| {
+            let Some(kind) = &t.kind else { return };
+            match &**kind {
+                TypeKind::Path { segments, args } => {
+                    self.type_path(segments, names);
+                    for a in args {
+                        self.type_names(a, names);
+                    }
                 }
-            }
-            TypeKind::Nil | TypeKind::Error => {}
-            TypeKind::SelfType => {
-                if let Some(id) = names.self_type().flatten() {
-                    self.m.refs.push((t.span, id));
+                TypeKind::Nil | TypeKind::Error => {}
+                TypeKind::SelfType => {
+                    if let Some(id) = names.self_type().flatten() {
+                        self.m.refs.push((t.span, id));
+                    }
                 }
-            }
-            TypeKind::Optional(t) | TypeKind::Array(t) | TypeKind::Rest(t) => {
-                self.type_names(t, names)
-            }
-            TypeKind::Union(ts) | TypeKind::Tuple(ts) => {
-                for t in ts {
-                    self.type_names(t, names);
+                TypeKind::Optional(t) | TypeKind::Array(t) | TypeKind::Rest(t) => {
+                    self.type_names(t, names)
                 }
-            }
-            TypeKind::Map { key, value } => {
-                self.type_names(key, names);
-                self.type_names(value, names);
-            }
-            TypeKind::Record(fields) => {
-                for f in fields {
-                    let text = self.text(f.name.sym);
-                    if BUILTIN_TYPES.contains(&text.as_str()) {
-                        self.m.diagnostics.push(crate::diag::warning(
+                TypeKind::Union(ts) | TypeKind::Tuple(ts) => {
+                    for t in ts {
+                        self.type_names(t, names);
+                    }
+                }
+                TypeKind::Map { key, value } => {
+                    self.type_names(key, names);
+                    self.type_names(value, names);
+                }
+                TypeKind::Record(fields) => {
+                    for f in fields {
+                        let text = self.text(f.name.sym);
+                        if BUILTIN_TYPES.contains(&text.as_str()) {
+                            self.m.diagnostics.push(crate::diag::warning(
                             f.name.span,
                             code::RECORD_FIELD_LIKE_TYPE,
                             format!(
@@ -345,22 +346,23 @@ impl<'a> Recorder<'a> {
                                  `#{{[{text}]: V}}`"
                             ),
                         ));
+                        }
+                        self.type_names(&f.ty, names);
                     }
-                    self.type_names(&f.ty, names);
+                }
+                TypeKind::Fn { params, rest, ret } => {
+                    for p in params {
+                        self.type_names(p, names);
+                    }
+                    if let Some(r) = rest {
+                        self.type_names(r, names);
+                    }
+                    if let Some(r) = ret {
+                        self.type_names(r, names);
+                    }
                 }
             }
-            TypeKind::Fn { params, rest, ret } => {
-                for p in params {
-                    self.type_names(p, names);
-                }
-                if let Some(r) = rest {
-                    self.type_names(r, names);
-                }
-                if let Some(r) = ret {
-                    self.type_names(r, names);
-                }
-            }
-        }
+        })
     }
 
     fn type_path(&mut self, segs: &[ast::Name], names: &dyn TypeNames<Res>) {
