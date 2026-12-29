@@ -20,8 +20,9 @@ use walk::{Items, Level, Next, OpenHole, OpenImpl, OpenMatch, OpenTemplate, Task
 /// (`orbit-check`, a language server) and never change how a program runs.
 #[derive(Clone, Debug)]
 pub struct ParseOptions {
-    /// How many constructs may be open inside each other. The parser and lowering need no limit,
-    /// because they keep nested code on the heap; what recurses over the result does.
+    /// How many constructs may be open inside each other. The compiler needs no limit, because
+    /// it keeps nested code on the heap; a tool whose own passes over the tree recurse sets one
+    /// that its stack has room for.
     pub max_depth: u32,
     /// Build a [`TypeKind`] tree for every type annotation (otherwise only spans are kept).
     pub type_trees: bool,
@@ -46,7 +47,7 @@ pub struct ParseOptions {
 impl Default for ParseOptions {
     fn default() -> ParseOptions {
         ParseOptions {
-            max_depth: 200,
+            max_depth: u32::MAX,
             type_trees: false,
             stub: false,
             doc_comments: false,
