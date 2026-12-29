@@ -1,0 +1,6 @@
+[package]
+name = "test"
+description = "Stands in for Rust's `test` crate on UEFI"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true

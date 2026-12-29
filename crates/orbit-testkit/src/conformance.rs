@@ -125,7 +125,7 @@ pub fn parse_manifest(text: &str) -> Result<Vec<Entry>> {
 }
 
 /// `A-B` or a single line `A`.
-fn line_range(v: &str) -> Option<(usize, usize)> {
+pub fn line_range(v: &str) -> Option<(usize, usize)> {
     let (a, b) = v.split_once('-').unwrap_or((v, v));
     a.parse().ok().zip(b.parse().ok())
 }

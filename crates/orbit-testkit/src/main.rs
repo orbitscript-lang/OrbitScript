@@ -17,6 +17,7 @@ mod liblua;
 mod process;
 mod ratchet;
 mod scoreboard;
+mod uefi;
 mod util;
 
 use std::ffi::OsString;
@@ -35,6 +36,7 @@ commands:
   capi          compare C programs on liborbit with the reference liblua
   coverage      check what the tests ran (tests/coverage/run.sh measures it)
   scoreboard    the whole Lua 5.5 compatibility picture in one report
+  uefi          run the standard tests inside UEFI firmware, in QEMU
   fuzz-syntax   compare compile errors on mutated programs with lua5.5
   fuzz          compare random library calls with the reference lua5.5
 
@@ -73,6 +75,7 @@ fn main() -> ExitCode {
         "liblua" => liblua::main(rest),
         "capi" => capi::main(rest),
         "coverage" => coverage::main(rest),
+        "uefi" => uefi::main(rest),
         "-h" | "--help" | "help" => {
             println!("{USAGE}");
             Ok(true)

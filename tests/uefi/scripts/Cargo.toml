@@ -1,0 +1,10 @@
+[package]
+name = "uefi-scripts"
+description = "Runs Lua test programs with the libraries a UEFI program has"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+orbit = { path = "../../../crates/orbit", default-features = false, features = ["debug"] }
+orbit-std = { path = "../../../crates/orbit-std", default-features = false, features = ["json"] }

@@ -2,7 +2,7 @@
 # a workspace of its own: it builds only for UEFI, and the `uefi` crate needs
 # a newer Rust than the MSRV.
 [workspace]
-members = ["entry"]
+members = ["entry", "scripts", "test"]
 
 [workspace.package]
 version = "0.0.0"
