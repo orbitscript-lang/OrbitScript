@@ -1,12 +1,14 @@
 //! The chunk's string pool: names and string constants, deduplicated.
 
+use std::sync::Arc;
+
 use crate::{HashSeed, SeededMap, StrId};
 
 /// Byte strings (Lua strings need not be UTF-8), each stored once.
 #[derive(Debug, Clone, Default)]
 pub struct StringPool {
-    strings: Vec<Box<[u8]>>,
-    index: SeededMap<Box<[u8]>, StrId>,
+    strings: Vec<Arc<[u8]>>,
+    index: SeededMap<Arc<[u8]>, StrId>,
 }
 
 impl StringPool {
@@ -35,8 +37,9 @@ impl StringPool {
             return id;
         }
         let id = StrId::from_index(self.strings.len());
-        self.strings.push(bytes.into());
-        self.index.insert(bytes.into(), id);
+        let bytes: Arc<[u8]> = bytes.into();
+        self.strings.push(bytes.clone());
+        self.index.insert(bytes, id);
         id
     }
 

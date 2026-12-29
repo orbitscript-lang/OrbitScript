@@ -9,6 +9,7 @@ mod disasm;
 mod expr;
 mod func;
 mod stmt;
+mod walk;
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -49,16 +50,20 @@ pub fn compile(chunk: &Chunk) -> Result<UnlinkedChunk, CompileError> {
     );
     let consts = consts::const_locals(chunk);
     let mut protos: Vec<Option<UnlinkedProto>> = vec![None];
-    // (function, proto index, capture sources computed from the parent's cell slots)
+    // (function, proto index, capture sources computed from the parent's cell slots and the
+    // captures' constant values)
     let main_captures = chunk
         .function(Chunk::MAIN)
         .captures
         .iter()
-        .map(|_| CaptureSource::Env)
-        .collect();
+        .map(|_| (CaptureSource::Env, None))
+        .unzip();
     let mut queue = VecDeque::from([(Chunk::MAIN, 0usize, main_captures, None)]);
-    while let Some((id, index, captures, self_local)) = queue.pop_front() {
-        let out = func::FuncState::new(chunk, id, &consts, self_local).compile()?;
+    while let Some((id, index, (captures, const_captures), self_local)) = queue.pop_front() {
+        let const_captures: Vec<Option<consts::ConstVal>> = const_captures;
+        let const_locals = &consts[id.index()];
+        let out =
+            func::FuncState::new(chunk, id, const_locals, &const_captures, self_local).compile()?;
         let mut proto = out.proto;
         proto.captures = captures;
         // The local each `local function` statement defines, found in one pass so a
@@ -83,13 +88,19 @@ pub fn compile(chunk: &Chunk) -> Result<UnlinkedChunk, CompileError> {
                 .captures
                 .iter()
                 .map(|c| match c.from {
-                    CaptureFrom::ParentLocal(l) => CaptureSource::Cell(
-                        out.cell_of[l.index()].expect("a captured local always has a cell slot"),
+                    CaptureFrom::ParentLocal(l) => (
+                        CaptureSource::Cell(
+                            out.cell_of[l.index()]
+                                .expect("a captured local always has a cell slot"),
+                        ),
+                        const_locals[l.index()],
                     ),
-                    CaptureFrom::ParentCapture(c) => CaptureSource::Capture(c.0 as u8),
-                    CaptureFrom::Env => CaptureSource::Env,
+                    CaptureFrom::ParentCapture(c) => {
+                        (CaptureSource::Capture(c.0 as u8), const_captures[c.index()])
+                    }
+                    CaptureFrom::Env => (CaptureSource::Env, None),
                 })
-                .collect();
+                .unzip();
             queue.push_back((
                 child,
                 child_index,

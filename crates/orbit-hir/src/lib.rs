@@ -12,7 +12,9 @@ mod analyze;
 mod diag;
 mod hash;
 mod ids;
+mod nested_drop;
 mod print;
+mod scoped_names;
 mod source;
 mod strings;
 mod verify;
@@ -24,6 +26,8 @@ pub use verify::{VerifyError, verify, verify_lowered};
 
 pub use hash::{HashSeed, SeededHasher, SeededMap, SeededSet};
 pub use ids::{BlockId, CaptureId, ExprId, FuncId, LabelId, LocalId, StmtId, StrId, TypeId};
+pub use nested_drop::drop_nested;
+pub use scoped_names::ScopedNames;
 pub use source::{Language, SourceInfo, Span};
 pub use strings::StringPool;
 

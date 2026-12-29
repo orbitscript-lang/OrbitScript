@@ -22,6 +22,8 @@
 
 use core::fmt;
 use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
 
 use crate::{
     CaptureSource, Constant, DebugInfo, FunctionName, LocalInfo, LocalSlot, Op, OperandOrigin,
@@ -67,6 +69,13 @@ type Result<T> = core::result::Result<T, FormatError>;
 /// Encode `chunk`. With `strip`, debug information is left out and the
 /// chunk is named `?`, as the reference names a stripped chunk.
 pub fn encode(chunk: &UnlinkedChunk, strip: bool) -> Vec<u8> {
+    encode_with(chunk, strip, RandomState::new())
+}
+
+/// [`encode`], finding repeated strings with this hasher rather than one
+/// with random keys from `std`. Scripts pick the strings, so give it a seed
+/// they can't know. The bytes written don't depend on it.
+pub fn encode_with<S: BuildHasher>(chunk: &UnlinkedChunk, strip: bool, hasher: S) -> Vec<u8> {
     let mut w = Writer(Vec::new());
     w.0.extend_from_slice(SIGNATURE);
     w.0.push(VERSION);
@@ -74,7 +83,7 @@ pub fn encode(chunk: &UnlinkedChunk, strip: bool) -> Vec<u8> {
     w.bytes(if strip { b"?" } else { chunk.name.as_bytes() });
     w.bytes(if strip { b"=?" } else { &chunk.source });
     w.uint(chunk.protos.len() as u64);
-    let mut strings = HashMap::new();
+    let mut strings = HashMap::with_hasher(hasher);
     for p in &chunk.protos {
         proto(&mut w, p, strip, &mut strings);
     }
@@ -433,11 +442,11 @@ pub fn decode_op(bytes: &[u8]) -> Result<Op> {
 
 /// `strings` maps each string constant written so far to its position in
 /// that sequence.
-fn proto<'a>(
+fn proto<'a, S: BuildHasher>(
     w: &mut Writer,
     p: &'a UnlinkedProto,
     strip: bool,
-    strings: &mut HashMap<&'a [u8], u64>,
+    strings: &mut HashMap<&'a [u8], u64, S>,
 ) {
     match &p.name {
         FunctionName::Main => w.0.push(0),

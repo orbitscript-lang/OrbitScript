@@ -3,10 +3,12 @@
 
 use std::cell::Cell as StdCell;
 use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
 
 use orbit_gc::{Gc, Liveness, Marker, Trace};
 
 use crate::object::{LuaHeap, LuaSpace};
+use crate::vm::CheapHash;
 
 /// Strings up to this many bytes are interned, so equal short strings are
 /// the same handle.
@@ -131,6 +133,30 @@ impl HashSeed {
     }
 }
 
+/// For `std` maps whose keys scripts pick, so that they need neither a hash
+/// a script can predict nor random keys from `std`.
+impl BuildHasher for HashSeed {
+    type Hasher = SeededHasher;
+
+    fn build_hasher(&self) -> SeededHasher {
+        SeededHasher(self.0)
+    }
+}
+
+/// The hasher a [`HashSeed`] builds: [`hash_bytes`]'s steps, but all 64
+/// bits of the result, which `std`'s maps use both ends of.
+pub(crate) struct SeededHasher(u64);
+
+impl Hasher for SeededHasher {
+    fn write(&mut self, b: &[u8]) {
+        self.0 = mix_bytes(self.0 ^ (b.len() as u64).wrapping_mul(K1), b);
+    }
+
+    fn finish(&self) -> u64 {
+        mix(self.0, K0)
+    }
+}
+
 #[inline(always)]
 fn mix(a: u64, b: u64) -> u64 {
     let r = (a as u128).wrapping_mul(b as u128);
@@ -140,9 +166,9 @@ fn mix(a: u64, b: u64) -> u64 {
 const K0: u64 = 0xa076_1d64_78bd_642f;
 const K1: u64 = 0xe703_7ed1_a0b4_28db;
 
-/// Seeded hash of a byte string. Never returns 0.
-pub(crate) fn hash_bytes(seed: HashSeed, b: &[u8]) -> u32 {
-    let mut h = seed.0 ^ (b.len() as u64).wrapping_mul(K1);
+/// Mix `b` into the state `h`, eight bytes at a time.
+#[inline(always)]
+fn mix_bytes(mut h: u64, b: &[u8]) -> u64 {
     let mut chunks = b.chunks_exact(8);
     for c in &mut chunks {
         let w = u64::from_le_bytes(c.try_into().unwrap_or([0; 8]));
@@ -154,6 +180,12 @@ pub(crate) fn hash_bytes(seed: HashSeed, b: &[u8]) -> u32 {
         buf[..rest.len()].copy_from_slice(rest);
         h = mix(h ^ u64::from_le_bytes(buf), K1);
     }
+    h
+}
+
+/// Seeded hash of a byte string. Never returns 0.
+pub(crate) fn hash_bytes(seed: HashSeed, b: &[u8]) -> u32 {
+    let h = mix_bytes(seed.0 ^ (b.len() as u64).wrapping_mul(K1), b);
     let h = mix(h, K0);
     (h as u32 ^ (h >> 32) as u32).max(1)
 }
@@ -660,7 +692,7 @@ mod tests {
 /// which [`LuaStr`] doesn't store, and a pointer that doesn't move.
 #[derive(Debug, Default)]
 pub(crate) struct CStrings {
-    copies: HashMap<Gc<LuaStr>, Box<[u8]>>,
+    copies: HashMap<Gc<LuaStr>, Box<[u8]>, CheapHash>,
 }
 
 impl CStrings {
