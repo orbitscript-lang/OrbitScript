@@ -36,7 +36,7 @@ let mut iso = orbit::Runtime::new().new_isolate(
 orbit_std::install(&mut iso, &orbit_std::Options::default())?;
 ```
 
-- **Stack.** The firmware promises 128 KiB, and going past the end is not caught. `native_stack_limit(64 << 10)` turns calls nested too deeply into a script error with room to spare.
+- **Stack.** The firmware promises 128 KiB, and going past the end is not caught. `native_stack_limit(64 << 10)` turns calls nested too deeply into a script error with room to spare. Compiling a script doesn't add to it, however deeply the source nests.
 - **Memory.** Set a limit. A script that passes it gets the error `not enough memory`; without one it can use up the machine's memory, which ends the program. An isolate takes about 700 KiB to begin with.
 - **Random numbers.** Making an isolate asks `std` for a random hash seed, which comes from the firmware's random number protocol, or on x86_64 from the processor (Rust 1.90 and later). `std` panics on a machine with neither. For those, pass a number that differs on every boot to `Config::fixed_hash_seed`. A constant is only safe if the program runs no untrusted scripts or data: whoever knows the seed can make tables slow. `math.random` starts from the clock; call `math.randomseed` for better.
 - **Output.** `print` writes to the console. `Isolate::set_stdout` sends it elsewhere.

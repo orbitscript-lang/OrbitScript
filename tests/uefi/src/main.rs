@@ -28,6 +28,7 @@ fn main() {
     the_heap_grows_and_shrinks();
     running_out_of_memory_is_an_error();
     deep_calls_are_an_error();
+    deeply_nested_source_compiles();
 
     println!("orbit-uefi: passed");
     shut_down();
@@ -43,10 +44,14 @@ fn shut_down() {
 
 /// An isolate as a UEFI program should make one.
 fn isolate() -> Isolate {
-    let mut iso = Runtime::new().new_isolate(
-        // The firmware promises a program 128 KiB of stack.
-        Config::default().native_stack_limit(64 << 10),
-    );
+    // The firmware promises a program 128 KiB of stack.
+    let mut config = Config::default().native_stack_limit(64 << 10);
+    // `run.sh` gives this machine no random numbers, and `std` panics when
+    // asked for some, so the host has to choose the seed.
+    if cfg!(target_arch = "aarch64") {
+        config = config.fixed_hash_seed(7);
+    }
+    let mut iso = Runtime::new().new_isolate(config);
     orbit_std::install(&mut iso, &orbit_std::Options::default()).expect("the libraries install");
     iso
 }
@@ -212,6 +217,25 @@ fn deep_calls_are_an_error() {
         local ok, e = pcall(f)
         assert(not ok and tostring(e):find("C stack overflow"), e)
         assert(levels > 10, levels)
+        "#,
+    );
+}
+
+/// Compiling keeps its work on the heap, so source may nest far deeper than
+/// the firmware's stack would allow.
+fn deeply_nested_source_compiles() {
+    let mut iso = isolate();
+    exec(
+        &mut iso,
+        r#"
+        local n = 40
+        local function nest(open, middle, close, name)
+          assert(load(open:rep(n) .. middle .. close:rep(n), name))
+        end
+        nest("local function f() ", "", "end ", "=lua")
+        nest("if x then ", "", "end ", "=lua")
+        nest("fn f() {", "", "}", "@nest.orb")
+        nest("match 1 { _ => ", "1", "}", "@nest.orb")
         "#,
     );
 }

@@ -17,12 +17,16 @@ boot() {
             name=BOOTX64.EFI
             code=/usr/share/OVMF/OVMF_CODE_4M.fd
             vars=/usr/share/OVMF/OVMF_VARS_4M.fd
-            qemu=(qemu-system-x86_64 -machine q35)
+            # The random number device gives the firmware random numbers to
+            # offer, which std needs for an isolate's hash seed.
+            qemu=(qemu-system-x86_64 -machine q35 -device virtio-rng-pci)
             ;;
         aarch64)
             name=BOOTAA64.EFI
             code=/usr/share/AAVMF/AAVMF_CODE.no-secboot.fd
             vars=/usr/share/AAVMF/AAVMF_VARS.fd
+            # No random numbers here, to check that a host can do without
+            # them by choosing the seed (`Config::fixed_hash_seed`).
             qemu=(qemu-system-aarch64 -machine virt -cpu cortex-a72)
             ;;
         *)
@@ -43,12 +47,10 @@ boot() {
     cp "target/$arch-unknown-uefi/release/orbit-uefi.efi" "$dir/disk/EFI/BOOT/$name"
     cp "$vars" "$dir/vars.fd"
 
-    # The random number device gives the firmware random numbers to offer,
-    # which std needs for an isolate's hash seed. The program shuts the
-    # machine down when it is done; one that hangs times out.
+    # The program shuts the machine down when it is done; one that hangs
+    # times out.
     local status=0
     timeout 60 "${qemu[@]}" -m 512 -display none -serial stdio -monitor none -net none -no-reboot \
-        -device virtio-rng-pci \
         -drive "if=pflash,format=raw,readonly=on,file=$code" \
         -drive "if=pflash,format=raw,file=$dir/vars.fd" \
         -drive "if=none,id=disk,format=raw,file=fat:rw:$dir/disk" \

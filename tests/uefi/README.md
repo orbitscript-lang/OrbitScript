@@ -8,6 +8,6 @@ sudo apt-get install qemu-system-x86 ovmf qemu-system-arm qemu-efi-aarch64
 tests/uefi/run.sh            # both; or name x86_64 or aarch64
 ```
 
-After the configuration it checks what differs from other systems: a heap whose arenas start small and move as they grow, the memory limit, the native stack limit, `print` on the console and redirected, and the libraries. It then shuts the machine down. The run passes if the program reached its last line; its output is in `target/boot-*/serial.log`.
+After the configuration it checks what differs from other systems: a heap whose arenas start small and move as they grow, the memory limit, the native stack limit, compiling deeply nested source, `print` on the console and redirected, and the libraries. It then shuts the machine down. The run passes if the program reached its last line; its output is in `target/boot-*/serial.log`.
 
 `entry/` is a small crate that lets a program use both `std` and the `uefi` crate. Its documentation explains why that takes an entry point of its own.
