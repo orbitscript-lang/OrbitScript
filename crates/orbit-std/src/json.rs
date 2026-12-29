@@ -21,6 +21,7 @@
 //! `json.object`, or have a `__tojson` of its own), and a `__jsontype` field (`"object"`, `"array"` or `"null"`) overrides the
 //! shape, as the markers and `null` use.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use orbit::stack::{
@@ -28,10 +29,6 @@ use orbit::stack::{
     upvalue_index,
 };
 use orbit::{Chunk, Language, OrbitString, native};
-use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
-
-/// How deep values nest, both ways: `serde_json`'s own limit for decoding.
-const MAX_DEPTH: usize = 128;
 
 /// The upvalues the module's functions share.
 const NULL: i32 = upvalue_index(1);
@@ -299,6 +296,8 @@ fn encode(s: &mut Stack<'_>, _: Any, options: Option<TableArg>) -> StackResult<O
         pretty: false,
         sort_keys: false,
         open: Vec::new(),
+        deep: BTreeSet::new(),
+        pending: None,
     };
     if let Some(TableArg(o)) = options {
         s.raw_get_field(o, b"pretty")?;
@@ -307,14 +306,11 @@ fn encode(s: &mut Stack<'_>, _: Any, options: Option<TableArg>) -> StackResult<O
         e.sort_keys = s.to_boolean(-1);
     }
     s.set_top(1)?;
-    match e.value(s, 1) {
+    match e.run(s) {
         Ok(()) => Ok(e.out.into()),
         Err(Fail::Raised(r)) => Err(r),
-        Err(Fail::Bad { message, path }) => {
-            let mut at = String::new();
-            for seg in path.iter().rev() {
-                at.push_str(seg);
-            }
+        Err(Fail::Bad(message)) => {
+            let at: String = e.open.iter().map(Open::segment).collect();
             let message = if at.is_empty() {
                 message
             } else {
@@ -329,8 +325,8 @@ fn encode(s: &mut Stack<'_>, _: Any, options: Option<TableArg>) -> StackResult<O
 enum Fail {
     /// A stack operation raised (out of memory).
     Raised(Raised),
-    /// The value has no JSON form; `path` is where, innermost first.
-    Bad { message: String, path: Vec<String> },
+    /// The value has no JSON form.
+    Bad(String),
 }
 
 impl From<Raised> for Fail {
@@ -340,21 +336,7 @@ impl From<Raised> for Fail {
 }
 
 fn bad(message: impl Into<String>) -> Fail {
-    Fail::Bad {
-        message: message.into(),
-        path: Vec::new(),
-    }
-}
-
-/// Add a path segment to a failure coming up from inside a table.
-fn within(r: Result<(), Fail>, seg: impl FnOnce() -> String) -> Result<(), Fail> {
-    r.map_err(|f| match f {
-        Fail::Bad { message, mut path } => {
-            path.push(seg());
-            Fail::Bad { message, path }
-        }
-        raised => raised,
-    })
+    Fail::Bad(message.into())
 }
 
 /// The shape a metatable asks for.
@@ -373,12 +355,170 @@ struct Encoder {
     out: Vec<u8>,
     pretty: bool,
     sort_keys: bool,
-    /// The tables being written, outermost first, to refuse cycles.
-    open: Vec<u64>,
+    /// The values being written, outermost first.
+    open: Vec<Open>,
+    /// The identities of the ones deeper than [`SHALLOW`], to refuse cycles without looking at
+    /// each.
+    deep: BTreeSet<u64>,
+    /// What a hook gave, to be written next.
+    pending: Option<i32>,
+}
+
+const SHALLOW: usize = 32;
+
+/// A table being written, or a value whose `__tojson` result is.
+struct Open {
+    id: u64,
+    /// The table's index in the window.
+    at: i32,
+    parts: Parts,
+}
+
+/// What is being written of an open value.
+enum Parts {
+    /// Element `i` of `length`.
+    Array { i: i64, length: i64 },
+    /// The member `key`, with its key below it in the window.
+    Object { key: String, first: bool },
+    /// Member `i` of `order`: their keys as written and where they are in the window.
+    Sorted { order: Vec<(String, i32)>, i: usize },
+    /// The value the hook gave, in a window that ends at `base` without it.
+    Hook { base: i32 },
+}
+
+impl Open {
+    /// Where the part being written is, for a message.
+    fn segment(&self) -> String {
+        match &self.parts {
+            Parts::Array { i, .. } => format!("[{i}]"),
+            Parts::Object { key, .. } => segment(key),
+            Parts::Sorted { order, i } => segment(&order[*i].0),
+            Parts::Hook { .. } => String::new(),
+        }
+    }
 }
 
 impl Encoder {
-    /// Write the value at absolute index `idx`.
+    /// Write the value at index 1. The values around the one being written wait in `open`, so
+    /// how deep they nest is limited by memory and not by the native stack.
+    fn run(&mut self, s: &mut Stack<'_>) -> Result<(), Fail> {
+        self.value(s, 1)?;
+        while !self.open.is_empty() {
+            match self.pending.take() {
+                Some(given) => self.value(s, given)?,
+                None => self.next_part(s)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Open the value at `at`, unless it already is.
+    fn enter(&mut self, s: &Stack<'_>, at: i32, parts: Parts) -> Result<(), Fail> {
+        let id = s.identity(at).expect("a table or userdata has an identity");
+        let shallow = &self.open[..self.open.len().min(SHALLOW)];
+        if shallow.iter().any(|o| o.id == id) || self.deep.contains(&id) {
+            return Err(bad("cannot encode a table that contains itself"));
+        }
+        if self.open.len() >= SHALLOW {
+            self.deep.insert(id);
+        }
+        self.open.push(Open { id, at, parts });
+        Ok(())
+    }
+
+    /// Close the innermost open value.
+    fn leave(&mut self) {
+        if let Some(open) = self.open.pop() {
+            if self.open.len() >= SHALLOW {
+                self.deep.remove(&open.id);
+            }
+        }
+    }
+
+    /// Go on with the innermost open value, whose last part has been written: write its next
+    /// part, or its end.
+    fn next_part(&mut self, s: &mut Stack<'_>) -> Result<(), Fail> {
+        let depth = self.open.len();
+        let open = self.open.last_mut().expect("an open value");
+        let t = open.at;
+        match &mut open.parts {
+            Parts::Hook { base } => {
+                let base = *base;
+                self.leave();
+                s.set_top(base)?;
+            }
+            Parts::Array { i, length } => {
+                if *i > 0 {
+                    s.set_top(-2)?;
+                }
+                if *i == *length {
+                    let empty = *length == 0;
+                    self.close(depth, empty, b']');
+                    self.leave();
+                    return Ok(());
+                }
+                *i += 1;
+                let i = *i;
+                self.separator(depth, i == 1);
+                s.raw_get_index(t, i)?;
+                self.value(s, s.top())?;
+            }
+            &mut Parts::Object { first, .. } => {
+                // Above the table: `nil` at first, then the last member's key and value.
+                if !first {
+                    s.set_top(-2)?;
+                }
+                if !s.next(t)? {
+                    self.close(depth, first, b'}');
+                    self.leave();
+                    return Ok(());
+                }
+                let key = key_text(s, s.top() - 1)?;
+                self.key(&key, depth, first)?;
+                if let Some(open) = self.open.last_mut() {
+                    open.parts = Parts::Object { key, first: false };
+                }
+                self.value(s, s.top())?;
+            }
+            Parts::Sorted { order, i } => {
+                let first = *i == usize::MAX;
+                *i = i.wrapping_add(1);
+                if !first {
+                    s.set_top(-2)?;
+                }
+                let Some((key, at)) = order.get_mut(*i) else {
+                    let empty = order.is_empty();
+                    self.close(depth, empty, b'}');
+                    self.leave();
+                    return Ok(s.set_top(t)?);
+                };
+                let (key, at) = (std::mem::take(key), *at);
+                self.key(&key, depth, first)?;
+                if let Some(Open {
+                    parts: Parts::Sorted { order, i },
+                    ..
+                }) = self.open.last_mut()
+                {
+                    order[*i].0 = key;
+                }
+                s.push_copy(at);
+                s.raw_get(t)?;
+                self.value(s, s.top())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Write the key of an object's member.
+    fn key(&mut self, key: &str, depth: usize, first: bool) -> Result<(), Fail> {
+        self.separator(depth, first);
+        write_string(&mut self.out, key.as_bytes())?;
+        self.out
+            .extend_from_slice(if self.pretty { b": " } else { b":" });
+        Ok(())
+    }
+
+    /// Write the value at absolute index `idx`, or open it.
     fn value(&mut self, s: &mut Stack<'_>, idx: i32) -> Result<(), Fail> {
         match s.type_at(idx) {
             Type::None | Type::Nil => self.out.extend_from_slice(b"null"),
@@ -425,17 +565,7 @@ impl Encoder {
         }
         // The value stays open while its replacement is written, so a hook that
         // gives back the value itself, or a table holding it, is a cycle.
-        let id = s
-            .identity(idx)
-            .expect("a table or userdata has an identity");
-        if self.open.contains(&id) {
-            return Err(bad("cannot encode a table that contains itself"));
-        }
-        if self.open.len() >= MAX_DEPTH {
-            return Err(bad(format!(
-                "cannot encode tables nested over {MAX_DEPTH} deep"
-            )));
-        }
+        self.enter(s, idx, Parts::Hook { base })?;
         s.push_copy(idx);
         s.call(1, 1)?;
         // A table must say its shape, so the hook reads as what it writes.
@@ -444,11 +574,7 @@ impl Encoder {
                 "__tojson returned a table that is not json.array(...) or json.object(...)",
             ));
         }
-        self.open.push(id);
-        let r = self.value(s, s.top());
-        self.open.pop();
-        r?;
-        s.set_top(base)?;
+        self.pending = Some(s.top());
         Ok(true)
     }
 
@@ -480,26 +606,6 @@ impl Encoder {
             }
             _ => {}
         }
-        let id = s.identity(t).expect("a table has an identity");
-        if self.open.contains(&id) {
-            return Err(bad("cannot encode a table that contains itself"));
-        }
-        if self.open.len() >= MAX_DEPTH {
-            return Err(bad(format!(
-                "cannot encode tables nested over {MAX_DEPTH} deep"
-            )));
-        }
-        self.open.push(id);
-        let base = s.top();
-        let r = self.table_body(s, t, shape);
-        self.open.pop();
-        if !matches!(r, Err(Fail::Raised(_))) {
-            s.set_top(base)?;
-        }
-        r
-    }
-
-    fn table_body(&mut self, s: &mut Stack<'_>, t: i32, shape: Shape) -> Result<(), Fail> {
         // Count the keys and see whether they are all positive integers.
         let (mut count, mut max, mut sequence) = (0_i64, 0_i64, true);
         s.push_nil();
@@ -527,81 +633,37 @@ impl Encoder {
             Shape::Object => None,
             _ => (sequence && max == count).then_some(count),
         };
-        let depth = self.open.len();
         if let Some(length) = length {
-            let count = length;
+            self.enter(s, t, Parts::Array { i: 0, length })?;
             self.out.push(b'[');
-            for i in 1..=count {
-                self.separator(depth, i == 1);
-                s.raw_get_index(t, i)?;
-                let v = s.top();
-                within(self.value(s, v), || format!("[{i}]"))?;
-                s.set_top(-2)?;
-            }
-            self.close(depth, count == 0, b']');
         } else {
+            let parts = if self.sort_keys {
+                Parts::Sorted {
+                    order: Vec::new(),
+                    i: usize::MAX,
+                }
+            } else {
+                Parts::Object {
+                    key: String::new(),
+                    first: true,
+                }
+            };
+            self.enter(s, t, parts)?;
             self.out.push(b'{');
             if self.sort_keys {
-                self.sorted_members(s, t, depth)?;
-            } else {
-                let mut first = true;
-                s.push_nil();
-                while s.next(t)? {
-                    self.member(s, -2, -1, depth, first)?;
-                    first = false;
-                    s.set_top(-2)?;
+                let sorted = sorted_keys(s, t)?;
+                if let Some(Open {
+                    parts: Parts::Sorted { order, .. },
+                    ..
+                }) = self.open.last_mut()
+                {
+                    *order = sorted;
                 }
+            } else {
+                s.push_nil();
             }
-            self.close(depth, count == 0, b'}');
         }
         Ok(())
-    }
-
-    /// The object's members in the byte order of their keys as written.
-    fn sorted_members(&mut self, s: &mut Stack<'_>, t: i32, depth: usize) -> Result<(), Fail> {
-        // Keep a copy of each key in the window, below the one `next` uses.
-        let first_key = s.top() + 1;
-        s.push_nil();
-        while s.next(t)? {
-            s.set_top(-2)?;
-            s.push_copy(-1);
-        }
-        let keys = s.top() - first_key + 1;
-        let mut order = Vec::with_capacity(keys as usize);
-        for k in first_key..first_key + keys {
-            order.push((key_text(s, k)?, k));
-        }
-        order.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        for (n, (text, k)) in order.into_iter().enumerate() {
-            self.separator(depth, n == 0);
-            write_string(&mut self.out, text.as_bytes())?;
-            self.out
-                .extend_from_slice(if self.pretty { b": " } else { b":" });
-            s.push_copy(k);
-            s.raw_get(t)?;
-            let v = s.top();
-            within(self.value(s, v), || segment(&text))?;
-            s.set_top(-2)?;
-        }
-        Ok(())
-    }
-
-    /// Write the member whose key and value are at `k` and `v`.
-    fn member(
-        &mut self,
-        s: &mut Stack<'_>,
-        k: i32,
-        v: i32,
-        depth: usize,
-        first: bool,
-    ) -> Result<(), Fail> {
-        let (k, v) = (s.abs_index(k), s.abs_index(v));
-        let text = key_text(s, k)?;
-        self.separator(depth, first);
-        write_string(&mut self.out, text.as_bytes())?;
-        self.out
-            .extend_from_slice(if self.pretty { b": " } else { b":" });
-        within(self.value(s, v), || segment(&text))
     }
 
     /// Before an element: a comma unless it's the first, then the newline
@@ -626,6 +688,25 @@ impl Encoder {
         self.out.push(b'\n');
         self.out.resize(self.out.len() + 2 * depth, b' ');
     }
+}
+
+/// The keys of the table at `t` as written, in byte order, and the indices of copies of them,
+/// which stay in the window.
+fn sorted_keys(s: &mut Stack<'_>, t: i32) -> Result<Vec<(String, i32)>, Fail> {
+    // The copies are below the key `next` uses.
+    let first_key = s.top() + 1;
+    s.push_nil();
+    while s.next(t)? {
+        s.set_top(-2)?;
+        s.push_copy(-1);
+    }
+    let keys = s.top() - first_key + 1;
+    let mut order = Vec::with_capacity(keys as usize);
+    for k in first_key..first_key + keys {
+        order.push((key_text(s, k)?, k));
+    }
+    order.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    Ok(order)
 }
 
 /// Whether the value at `idx` has a `__tojson` function of its own.
@@ -735,167 +816,409 @@ fn decode(s: &mut Stack<'_>, text: OrbitString, options: Option<TableArg>) -> St
         }
     };
     s.set_top(1)?;
-    let mut raised = None;
-    let mut de = serde_json::Deserializer::from_slice(&text);
-    let r = Build {
-        s: &mut *s,
-        raised: &mut raised,
+    let mut d = Decoder {
+        text: &text,
+        at: 0,
         keep_null,
-    }
-    .deserialize(&mut de)
-    .and_then(|()| de.end());
-    if let Some(r) = raised {
-        return Err(r);
-    }
-    match r {
+        buf: Vec::new(),
+    };
+    match d.run(s) {
         Ok(()) => Ok(Return::values(1)),
-        Err(e) => {
+        Err(Stop::Raised(r)) => Err(r),
+        Err(Stop::Syntax(message)) => {
+            let message = d.locate(message);
             s.set_top(1)?;
             s.push_nil();
-            s.push_bytes(e.to_string().as_bytes());
+            s.push_bytes(message.as_bytes());
             Ok(Return::values(2))
         }
     }
 }
 
-/// Pushes the value it reads. A stack operation that raises (out of
-/// memory) is kept in `raised` and stops the parse.
-struct Build<'a, 'b> {
-    s: &'a mut Stack<'b>,
-    raised: &'a mut Option<Raised>,
+/// Why decoding stopped.
+enum Stop {
+    /// A stack operation raised (out of memory).
+    Raised(Raised),
+    /// The text isn't JSON, at the decoder's position.
+    Syntax(&'static str),
+}
+
+impl From<Raised> for Stop {
+    fn from(r: Raised) -> Stop {
+        Stop::Raised(r)
+    }
+}
+
+struct Decoder<'a> {
+    text: &'a [u8],
+    at: usize,
     /// JSON `null` is `json.null`; otherwise it is `nil`.
     keep_null: bool,
+    /// A string's bytes, when it has escapes.
+    buf: Vec<u8>,
 }
 
-impl<'b> Build<'_, 'b> {
-    fn again(&mut self) -> Build<'_, 'b> {
-        Build {
-            s: &mut *self.s,
-            raised: &mut *self.raised,
-            keep_null: self.keep_null,
+/// An array or object whose table is in the window, below the value being read.
+enum Container {
+    Array { len: i64, holes: bool },
+    Object { empty: bool },
+}
+
+impl Decoder<'_> {
+    /// Push the value `text` holds. The containers around the one being read wait in a list, so
+    /// how deep they nest is limited by memory and not by the native stack.
+    fn run(&mut self, s: &mut Stack<'_>) -> Result<(), Stop> {
+        let mut open: Vec<Container> = Vec::new();
+        loop {
+            // A value.
+            match self.peek() {
+                Some(b'[') => {
+                    self.at += 1;
+                    s.create_table(0, 0);
+                    open.push(Container::Array {
+                        len: 0,
+                        holes: false,
+                    });
+                    if self.peek() != Some(b']') {
+                        continue;
+                    }
+                }
+                Some(b'{') => {
+                    self.at += 1;
+                    s.create_table(0, 0);
+                    open.push(Container::Object { empty: true });
+                    if self.peek() != Some(b'}') {
+                        self.key(s)?;
+                        continue;
+                    }
+                }
+                Some(c) => {
+                    self.scalar(s, c)?;
+                    if self.stored(s, &mut open)? {
+                        continue;
+                    }
+                }
+                None => return Err(self.eof(&open)),
+            }
+            // What ends here.
+            loop {
+                let Some(last) = open.pop() else {
+                    return match self.peek() {
+                        None => Ok(()),
+                        Some(_) => Err(self.fail("trailing characters")),
+                    };
+                };
+                self.at += 1;
+                match last {
+                    Container::Array { len, holes: true } => mark_length(s, len)?,
+                    Container::Object { empty: true } => {
+                        // Mark it, so it encodes as `{}` again.
+                        s.push_copy(OBJECT_META);
+                        s.set_metatable(-2)?;
+                    }
+                    _ => {}
+                }
+                if self.stored(s, &mut open)? {
+                    break;
+                }
+            }
         }
     }
 
-    fn check<E: de::Error>(&mut self, r: StackResult<()>) -> Result<(), E> {
-        r.map_err(|e| {
-            *self.raised = Some(e);
-            E::custom("out of memory")
+    /// Put the value on top into the innermost container. True if another value follows there,
+    /// false at the container's end.
+    fn stored(&mut self, s: &mut Stack<'_>, open: &mut [Container]) -> Result<bool, Stop> {
+        let Some(container) = open.last_mut() else {
+            return Ok(false);
+        };
+        match container {
+            Container::Array { len, holes } => {
+                *len += 1;
+                *holes |= s.type_at(-1) == Type::Nil;
+                s.raw_set_index(-2, *len)?;
+                match self.peek() {
+                    Some(b',') => {
+                        self.at += 1;
+                        if self.peek() == Some(b']') {
+                            return Err(self.fail("trailing comma"));
+                        }
+                        Ok(true)
+                    }
+                    Some(b']') => Ok(false),
+                    Some(_) => Err(self.fail("expected `,` or `]`")),
+                    None => Err(self.fail_end("EOF while parsing a list")),
+                }
+            }
+            Container::Object { empty } => {
+                *empty = false;
+                s.raw_set(-3)?;
+                match self.peek() {
+                    Some(b',') => {
+                        self.at += 1;
+                        if self.peek() == Some(b'}') {
+                            return Err(self.fail("trailing comma"));
+                        }
+                        self.key(s)?;
+                        Ok(true)
+                    }
+                    Some(b'}') => Ok(false),
+                    Some(_) => Err(self.fail("expected `,` or `}`")),
+                    None => Err(self.fail_end("EOF while parsing an object")),
+                }
+            }
+        }
+    }
+
+    /// An object's key and its `:`.
+    fn key(&mut self, s: &mut Stack<'_>) -> Result<(), Stop> {
+        match self.peek() {
+            Some(b'"') => self.string(s)?,
+            Some(_) => return Err(self.fail("key must be a string")),
+            None => return Err(self.fail_end("EOF while parsing an object")),
+        }
+        match self.peek() {
+            Some(b':') => self.at += 1,
+            Some(_) => return Err(self.fail("expected `:`")),
+            None => return Err(self.fail_end("EOF while parsing an object")),
+        }
+        Ok(())
+    }
+
+    /// The next byte that isn't white space.
+    fn peek(&mut self) -> Option<u8> {
+        loop {
+            match self.text.get(self.at) {
+                Some(b' ' | b'\n' | b'\t' | b'\r') => self.at += 1,
+                other => return other.copied(),
+            }
+        }
+    }
+
+    /// An error at the current byte.
+    fn fail(&mut self, message: &'static str) -> Stop {
+        self.at += 1;
+        Stop::Syntax(message)
+    }
+
+    /// An error at the end of the text.
+    fn fail_end(&mut self, message: &'static str) -> Stop {
+        self.at = self.text.len();
+        Stop::Syntax(message)
+    }
+
+    fn eof(&mut self, open: &[Container]) -> Stop {
+        self.fail_end(match open.last() {
+            Some(Container::Array { len: 0, .. }) => "EOF while parsing a list",
+            _ => "EOF while parsing a value",
         })
     }
-}
 
-impl<'de> DeserializeSeed<'de> for Build<'_, '_> {
-    type Value = ();
-
-    fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
-        d.deserialize_any(self)
-    }
-}
-
-impl<'de> Visitor<'de> for Build<'_, '_> {
-    type Value = ();
-
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a JSON value")
+    /// `message` with the line and column of the last byte read.
+    fn locate(&self, message: &str) -> String {
+        let before = &self.text[..self.at.min(self.text.len())];
+        let line = before.iter().filter(|&&b| b == b'\n').count() + 1;
+        let column = before.iter().rev().take_while(|&&b| b != b'\n').count();
+        format!("{message} at line {line} column {column}")
     }
 
-    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
-        if self.keep_null {
-            self.s.push_copy(NULL);
+    /// Push the scalar starting with `c`.
+    fn scalar(&mut self, s: &mut Stack<'_>, c: u8) -> Result<(), Stop> {
+        match c {
+            b'"' => return self.string(s),
+            b'-' | b'0'..=b'9' => return self.number(s),
+            b'n' => {
+                self.word(b"null")?;
+                if self.keep_null {
+                    s.push_copy(NULL);
+                } else {
+                    s.push_nil();
+                }
+            }
+            b't' => {
+                self.word(b"true")?;
+                s.push_boolean(true);
+            }
+            b'f' => {
+                self.word(b"false")?;
+                s.push_boolean(false);
+            }
+            _ => return Err(self.fail("expected value")),
+        }
+        Ok(())
+    }
+
+    fn word(&mut self, word: &[u8]) -> Result<(), Stop> {
+        for &b in word {
+            match self.text.get(self.at) {
+                Some(&c) if c == b => self.at += 1,
+                Some(_) => return Err(self.fail("expected ident")),
+                None => return Err(self.fail_end("EOF while parsing a value")),
+            }
+        }
+        Ok(())
+    }
+
+    fn digits(&mut self) -> usize {
+        let rest = &self.text[self.at..];
+        let n = rest
+            .iter()
+            .position(|b| !b.is_ascii_digit())
+            .unwrap_or(rest.len());
+        self.at += n;
+        n
+    }
+
+    fn some_digits(&mut self) -> Result<(), Stop> {
+        if self.digits() > 0 {
+            Ok(())
+        } else if self.at == self.text.len() {
+            Err(self.fail_end("EOF while parsing a value"))
         } else {
-            self.s.push_nil();
+            Err(self.fail("invalid number"))
         }
-        Ok(())
     }
 
-    fn visit_bool<E: de::Error>(self, b: bool) -> Result<(), E> {
-        self.s.push_boolean(b);
-        Ok(())
-    }
-
-    fn visit_i64<E: de::Error>(self, n: i64) -> Result<(), E> {
-        self.s.push_integer(n);
-        Ok(())
-    }
-
-    fn visit_u64<E: de::Error>(self, n: u64) -> Result<(), E> {
+    fn number(&mut self, s: &mut Stack<'_>) -> Result<(), Stop> {
+        let start = self.at;
+        self.at += usize::from(self.text[start] == b'-');
+        if self.text.get(self.at) == Some(&b'0') {
+            self.at += 1;
+            if self.text.get(self.at).is_some_and(u8::is_ascii_digit) {
+                return Err(self.fail("invalid number"));
+            }
+        } else {
+            self.some_digits()?;
+        }
+        let mut integer = true;
+        if self.text.get(self.at) == Some(&b'.') {
+            integer = false;
+            self.at += 1;
+            self.some_digits()?;
+        }
+        if let Some(b'e' | b'E') = self.text.get(self.at) {
+            integer = false;
+            self.at += 1;
+            if let Some(b'+' | b'-') = self.text.get(self.at) {
+                self.at += 1;
+            }
+            self.some_digits()?;
+        }
+        let text = std::str::from_utf8(&self.text[start..self.at]).expect("ASCII");
+        if integer && text != "-0" {
+            if let Ok(n) = text.parse() {
+                s.push_integer(n);
+                return Ok(());
+            }
+        }
         // Past the integers, the nearest float, as Lua reads such numerals.
-        match i64::try_from(n) {
-            Ok(n) => self.s.push_integer(n),
-            Err(_) => self.s.push_number(n as f64),
+        let f: f64 = text.parse().expect("a JSON number");
+        if f.is_infinite() {
+            return Err(Stop::Syntax("number out of range"));
         }
+        s.push_number(f);
         Ok(())
     }
 
-    fn visit_f64<E: de::Error>(self, f: f64) -> Result<(), E> {
-        self.s.push_number(f);
-        Ok(())
-    }
-
-    fn visit_str<E: de::Error>(self, text: &str) -> Result<(), E> {
-        self.s.push_bytes(text.as_bytes());
-        Ok(())
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<(), A::Error> {
-        self.s.create_table(seq.size_hint().unwrap_or(0) as i32, 0);
-        let (mut i, mut holes) = (0, false);
-        while seq.next_element_seed(self.again())?.is_some() {
-            i += 1;
-            holes |= self.s.type_at(-1) == Type::Nil;
-            let r = self.s.raw_set_index(-2, i);
-            self.check(r)?;
+    /// Push the string whose opening quote is next.
+    fn string(&mut self, s: &mut Stack<'_>) -> Result<(), Stop> {
+        self.at += 1;
+        let mut start = self.at;
+        self.buf.clear();
+        loop {
+            let rest = &self.text[self.at..];
+            let special = rest
+                .iter()
+                .position(|&b| b == b'"' || b == b'\\' || b < b' ');
+            let Some(n) = special else {
+                return Err(self.fail_end("EOF while parsing a string"));
+            };
+            self.at += n;
+            let run = &self.text[start..self.at];
+            match self.text[self.at] {
+                b'"' => {
+                    self.at += 1;
+                    let bytes = if self.buf.is_empty() {
+                        run
+                    } else {
+                        self.buf.extend_from_slice(run);
+                        &self.buf
+                    };
+                    if !bytes.is_ascii() && std::str::from_utf8(bytes).is_err() {
+                        return Err(Stop::Syntax("invalid unicode code point"));
+                    }
+                    s.push_bytes(bytes);
+                    return Ok(());
+                }
+                b'\\' => {
+                    self.buf.extend_from_slice(run);
+                    self.at += 1;
+                    self.escape()?;
+                    start = self.at;
+                }
+                _ => {
+                    return Err(self
+                        .fail("control character (\\u0000-\\u001F) found while parsing a string"));
+                }
+            }
         }
-        if holes {
-            // Keep the length, as json.array(t, n) does, so it encodes back
-            // with its nulls.
-            let r = mark_length(self.s, i);
-            self.check(r)?;
-        }
+    }
+
+    /// The escape after a backslash, into `buf`.
+    fn escape(&mut self) -> Result<(), Stop> {
+        let Some(&c) = self.text.get(self.at) else {
+            return Err(self.fail_end("EOF while parsing a string"));
+        };
+        self.at += 1;
+        let byte = match c {
+            b'"' | b'\\' | b'/' => c,
+            b'b' => 8,
+            b'f' => 12,
+            b'n' => b'\n',
+            b'r' => b'\r',
+            b't' => b'\t',
+            b'u' => {
+                let mut code = self.hex4()?;
+                if (0xDC00..0xE000).contains(&code) {
+                    return Err(Stop::Syntax("lone leading surrogate in hex escape"));
+                }
+                if (0xD800..0xDC00).contains(&code) {
+                    for want in *b"\\u" {
+                        match self.text.get(self.at) {
+                            Some(&c) if c == want => self.at += 1,
+                            Some(_) => return Err(self.fail("unexpected end of hex escape")),
+                            None => return Err(self.fail_end("EOF while parsing a string")),
+                        }
+                    }
+                    let low = self.hex4()?;
+                    if !(0xDC00..0xE000).contains(&low) {
+                        return Err(Stop::Syntax("lone leading surrogate in hex escape"));
+                    }
+                    code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                }
+                let c = char::from_u32(code).expect("a scalar value");
+                let mut utf8 = [0; 4];
+                self.buf
+                    .extend_from_slice(c.encode_utf8(&mut utf8).as_bytes());
+                return Ok(());
+            }
+            _ => return Err(Stop::Syntax("invalid escape")),
+        };
+        self.buf.push(byte);
         Ok(())
     }
 
-    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<(), A::Error> {
-        self.s.create_table(0, map.size_hint().unwrap_or(0) as i32);
-        let mut empty = true;
-        while map.next_key_seed(Key { s: &mut *self.s })?.is_some() {
-            empty = false;
-            map.next_value_seed(self.again())?;
-            let r = self.s.raw_set(-3);
-            self.check(r)?;
+    fn hex4(&mut self) -> Result<u32, Stop> {
+        let Some(digits) = self.text.get(self.at..self.at + 4) else {
+            return Err(self.fail_end("EOF while parsing a string"));
+        };
+        self.at += 4;
+        let mut code = 0;
+        for &d in digits {
+            let Some(d) = (d as char).to_digit(16) else {
+                return Err(Stop::Syntax("invalid escape"));
+            };
+            code = code * 16 + d;
         }
-        if empty {
-            // Mark it, so it encodes as `{}` again.
-            self.s.push_copy(OBJECT_META);
-            let r = self.s.set_metatable(-2);
-            self.check(r)?;
-        }
-        Ok(())
-    }
-}
-
-/// Pushes an object key as a string.
-struct Key<'a, 'b> {
-    s: &'a mut Stack<'b>,
-}
-
-impl<'de> DeserializeSeed<'de> for Key<'_, '_> {
-    type Value = ();
-
-    fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
-        d.deserialize_str(self)
-    }
-}
-
-impl<'de> Visitor<'de> for Key<'_, '_> {
-    type Value = ();
-
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a string key")
-    }
-
-    fn visit_str<E: de::Error>(self, text: &str) -> Result<(), E> {
-        self.s.push_bytes(text.as_bytes());
-        Ok(())
+        Ok(code)
     }
 }
