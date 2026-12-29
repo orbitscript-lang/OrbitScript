@@ -66,7 +66,7 @@ impl<'f> Generics<'f> {
 
 /// Whether `t` mentions any of the generic parameters `gens`.
 fn mentions(types: &Types, t: TypeId, gens: &[SymbolId]) -> bool {
-    match types.get(t) {
+    crate::deep(|| match types.get(t) {
         Ty::Param(p) => gens.contains(p),
         Ty::Union(ts) | Ty::Nominal(_, ts) | Ty::Variant(_, ts) => {
             ts.iter().any(|&t| mentions(types, t, gens))
@@ -85,5 +85,5 @@ fn mentions(types: &Types, t: TypeId, gens: &[SymbolId]) -> bool {
                     .any(|&t| mentions(types, t, gens))
         }
         _ => false,
-    }
+    })
 }

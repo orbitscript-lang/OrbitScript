@@ -306,46 +306,55 @@ impl Types {
 
     /// Whether a value of type `src` may be used where `dst` is expected.
     pub fn assignable(&self, src: TypeId, dst: TypeId) -> bool {
-        if src == dst {
-            return true;
-        }
-        match (self.get(src), self.get(dst)) {
-            (Ty::Any, _) | (_, Ty::Any) => true,
-            (Ty::Union(ms), _) => ms.iter().all(|&m| self.assignable(m, dst)),
-            (_, Ty::Union(ms)) => ms.iter().any(|&m| self.assignable(src, m)),
-            // Generic parameters are only themselves (or `any`) inside their item.
-            (Ty::Param(_), _) | (_, Ty::Param(_)) => false,
-            (
-                Ty::Array(_) | Ty::Map(..) | Ty::Record { .. } | Ty::Nominal(..) | Ty::Variant(..),
-                Ty::Table,
-            ) => true,
-            (Ty::Fn(_), Ty::Function) => true,
-            (Ty::Array(a), Ty::Array(b)) => self.same(*a, *b),
-            (Ty::Map(ka, va), Ty::Map(kb, vb)) => self.same(*ka, *kb) && self.same(*va, *vb),
-            (Ty::Array(a), Ty::Map(k, v)) => self.assignable(self.int, *k) && self.same(*a, *v),
-            (Ty::Record { fields: fa, .. }, Ty::Record { fields: fb, .. }) => {
-                fb.iter()
-                    .all(|(name, tb)| match fa.iter().find(|(n, _)| n == name) {
-                        Some((_, ta)) => self.assignable(*ta, *tb),
-                        None => self.may_be_nil(*tb),
-                    })
+        crate::deep(|| {
+            if src == dst {
+                return true;
             }
-            (Ty::Record { fields, .. }, Ty::Map(k, v)) => {
-                self.assignable(self.str, *k) && fields.iter().all(|(_, t)| self.assignable(*t, *v))
+            match (self.get(src), self.get(dst)) {
+                (Ty::Any, _) | (_, Ty::Any) => true,
+                (Ty::Union(ms), _) => ms.iter().all(|&m| self.assignable(m, dst)),
+                (_, Ty::Union(ms)) => ms.iter().any(|&m| self.assignable(src, m)),
+                // Generic parameters are only themselves (or `any`) inside their item.
+                (Ty::Param(_), _) | (_, Ty::Param(_)) => false,
+                (
+                    Ty::Array(_)
+                    | Ty::Map(..)
+                    | Ty::Record { .. }
+                    | Ty::Nominal(..)
+                    | Ty::Variant(..),
+                    Ty::Table,
+                ) => true,
+                (Ty::Fn(_), Ty::Function) => true,
+                (Ty::Array(a), Ty::Array(b)) => self.same(*a, *b),
+                (Ty::Map(ka, va), Ty::Map(kb, vb)) => self.same(*ka, *kb) && self.same(*va, *vb),
+                (Ty::Array(a), Ty::Map(k, v)) => self.assignable(self.int, *k) && self.same(*a, *v),
+                (Ty::Record { fields: fa, .. }, Ty::Record { fields: fb, .. }) => {
+                    fb.iter()
+                        .all(|(name, tb)| match fa.iter().find(|(n, _)| n == name) {
+                            Some((_, ta)) => self.assignable(*ta, *tb),
+                            None => self.may_be_nil(*tb),
+                        })
+                }
+                (Ty::Record { fields, .. }, Ty::Map(k, v)) => {
+                    self.assignable(self.str, *k)
+                        && fields.iter().all(|(_, t)| self.assignable(*t, *v))
+                }
+                (Ty::Nominal(a, aa), Ty::Nominal(b, ba)) => {
+                    a == b
+                        && aa.len() == ba.len()
+                        && aa.iter().zip(ba).all(|(x, y)| self.same(*x, *y))
+                }
+                (Ty::Variant(v, va), Ty::Nominal(e, ea)) => {
+                    self.variant_enum(*v) == Some(*e)
+                        && va.len() == ea.len()
+                        && va.iter().zip(ea).all(|(x, y)| self.same(*x, *y))
+                }
+                (Ty::Variant(a, aa), Ty::Variant(b, ba)) => a == b && aa == ba,
+                (Ty::Fn(a), Ty::Fn(b)) => self.fn_assignable(a, b),
+                (Ty::Rest(a), Ty::Rest(b)) => self.assignable(*a, *b),
+                _ => false,
             }
-            (Ty::Nominal(a, aa), Ty::Nominal(b, ba)) => {
-                a == b && aa.len() == ba.len() && aa.iter().zip(ba).all(|(x, y)| self.same(*x, *y))
-            }
-            (Ty::Variant(v, va), Ty::Nominal(e, ea)) => {
-                self.variant_enum(*v) == Some(*e)
-                    && va.len() == ea.len()
-                    && va.iter().zip(ea).all(|(x, y)| self.same(*x, *y))
-            }
-            (Ty::Variant(a, aa), Ty::Variant(b, ba)) => a == b && aa == ba,
-            (Ty::Fn(a), Ty::Fn(b)) => self.fn_assignable(a, b),
-            (Ty::Rest(a), Ty::Rest(b)) => self.assignable(*a, *b),
-            _ => false,
-        }
+        })
     }
 
     /// Assignable both ways: for mutable containers, which are invariant.
@@ -376,214 +385,222 @@ impl Types {
 
     /// Replaces generic parameters by their bindings.
     pub fn subst(&mut self, t: TypeId, map: &HashMap<SymbolId, TypeId>) -> TypeId {
-        if map.is_empty() {
-            return t;
-        }
-        match self.get(t).clone() {
-            Ty::Param(p) => map.get(&p).copied().unwrap_or(t),
-            Ty::Union(ms) => {
-                let ms: Vec<_> = ms.iter().map(|&m| self.subst(m, map)).collect();
-                self.union(&ms)
+        crate::deep(|| {
+            if map.is_empty() {
+                return t;
             }
-            Ty::Array(e) => {
-                let e = self.subst(e, map);
-                self.intern(Ty::Array(e))
+            match self.get(t).clone() {
+                Ty::Param(p) => map.get(&p).copied().unwrap_or(t),
+                Ty::Union(ms) => {
+                    let ms: Vec<_> = ms.iter().map(|&m| self.subst(m, map)).collect();
+                    self.union(&ms)
+                }
+                Ty::Array(e) => {
+                    let e = self.subst(e, map);
+                    self.intern(Ty::Array(e))
+                }
+                Ty::Map(k, v) => {
+                    let (k, v) = (self.subst(k, map), self.subst(v, map));
+                    self.intern(Ty::Map(k, v))
+                }
+                Ty::Record { fields, inferred } => {
+                    let fields = fields
+                        .into_iter()
+                        .map(|(n, f)| (n, self.subst(f, map)))
+                        .collect();
+                    self.intern(Ty::Record { fields, inferred })
+                }
+                Ty::Fn(f) => {
+                    let params = f.params.iter().map(|&p| self.subst(p, map)).collect();
+                    let rest = f.rest.map(|r| self.subst(r, map));
+                    let results = f
+                        .results
+                        .as_ref()
+                        .map(|rs| rs.iter().map(|&r| self.subst(r, map)).collect());
+                    self.intern(Ty::Fn(FnTy {
+                        params,
+                        rest,
+                        results,
+                        required: f.required,
+                        method: f.method,
+                        generics: f.generics.clone(),
+                    }))
+                }
+                Ty::Nominal(id, args) => {
+                    let args = args.iter().map(|&a| self.subst(a, map)).collect();
+                    self.intern(Ty::Nominal(id, args))
+                }
+                Ty::Variant(id, args) => {
+                    let args = args.iter().map(|&a| self.subst(a, map)).collect();
+                    self.intern(Ty::Variant(id, args))
+                }
+                Ty::Rest(e) => {
+                    let e = self.subst(e, map);
+                    self.intern(Ty::Rest(e))
+                }
+                _ => t,
             }
-            Ty::Map(k, v) => {
-                let (k, v) = (self.subst(k, map), self.subst(v, map));
-                self.intern(Ty::Map(k, v))
-            }
-            Ty::Record { fields, inferred } => {
-                let fields = fields
-                    .into_iter()
-                    .map(|(n, f)| (n, self.subst(f, map)))
-                    .collect();
-                self.intern(Ty::Record { fields, inferred })
-            }
-            Ty::Fn(f) => {
-                let params = f.params.iter().map(|&p| self.subst(p, map)).collect();
-                let rest = f.rest.map(|r| self.subst(r, map));
-                let results = f
-                    .results
-                    .as_ref()
-                    .map(|rs| rs.iter().map(|&r| self.subst(r, map)).collect());
-                self.intern(Ty::Fn(FnTy {
-                    params,
-                    rest,
-                    results,
-                    required: f.required,
-                    method: f.method,
-                    generics: f.generics.clone(),
-                }))
-            }
-            Ty::Nominal(id, args) => {
-                let args = args.iter().map(|&a| self.subst(a, map)).collect();
-                self.intern(Ty::Nominal(id, args))
-            }
-            Ty::Variant(id, args) => {
-                let args = args.iter().map(|&a| self.subst(a, map)).collect();
-                self.intern(Ty::Variant(id, args))
-            }
-            Ty::Rest(e) => {
-                let e = self.subst(e, map);
-                self.intern(Ty::Rest(e))
-            }
-            _ => t,
-        }
+        })
     }
 
     /// Binds the generic parameters in `pattern` from `actual` (the first binding wins).
     pub fn unify(&mut self, pattern: TypeId, actual: TypeId, map: &mut HashMap<SymbolId, TypeId>) {
-        match (self.get(pattern).clone(), self.get(actual).clone()) {
-            (Ty::Param(p), _) => {
-                if !map.contains_key(&p) && actual != self.nil {
-                    map.insert(p, actual);
-                }
-            }
-            (Ty::Array(a), Ty::Array(b)) | (Ty::Rest(a), Ty::Rest(b)) => self.unify(a, b, map),
-            (Ty::Map(ka, va), Ty::Map(kb, vb)) => {
-                self.unify(ka, kb, map);
-                self.unify(va, vb, map);
-            }
-            // An array is a map from `int`.
-            (Ty::Map(k, v), Ty::Array(e)) => {
-                let int = self.int;
-                self.unify(k, int, map);
-                self.unify(v, e, map);
-            }
-            (Ty::Union(ms), _) if !ms.iter().any(|&m| matches!(self.get(m), Ty::Param(_))) => {
-                // `[T] | table`: the members that can bind something try in turn.
-                for m in ms {
-                    self.unify(m, actual, map);
-                }
-            }
-            (Ty::Union(ms), _) => {
-                // `T?` against a value: bind `T` to the value without nil.
-                let non_param: Vec<_> = ms
-                    .iter()
-                    .copied()
-                    .filter(|&m| !matches!(self.get(m), Ty::Param(_)))
-                    .collect();
-                if let Some(&p) = ms.iter().find(|&&m| matches!(self.get(m), Ty::Param(_))) {
-                    let rest: Vec<_> = self
-                        .members(actual)
-                        .into_iter()
-                        .filter(|m| !non_param.contains(m))
-                        .collect();
-                    if !rest.is_empty() {
-                        let r = self.union(&rest);
-                        self.unify(p, r, map);
+        crate::deep(|| {
+            match (self.get(pattern).clone(), self.get(actual).clone()) {
+                (Ty::Param(p), _) => {
+                    if !map.contains_key(&p) && actual != self.nil {
+                        map.insert(p, actual);
                     }
                 }
-            }
-            (Ty::Nominal(a, aa), Ty::Nominal(b, ba)) if a == b => {
-                for (x, y) in aa.into_iter().zip(ba) {
-                    self.unify(x, y, map);
+                (Ty::Array(a), Ty::Array(b)) | (Ty::Rest(a), Ty::Rest(b)) => self.unify(a, b, map),
+                (Ty::Map(ka, va), Ty::Map(kb, vb)) => {
+                    self.unify(ka, kb, map);
+                    self.unify(va, vb, map);
                 }
-            }
-            (Ty::Fn(fa), Ty::Fn(fb)) => {
-                for (&x, &y) in fa.params.iter().zip(&fb.params) {
-                    self.unify(x, y, map);
+                // An array is a map from `int`.
+                (Ty::Map(k, v), Ty::Array(e)) => {
+                    let int = self.int;
+                    self.unify(k, int, map);
+                    self.unify(v, e, map);
                 }
-                if let (Some(ra), Some(rb)) = (&fa.results, &fb.results) {
-                    // Position by position, a `...T` tail standing for each position it covers.
-                    for i in 0..ra.len().max(rb.len()) {
-                        if let (Some(x), Some(y)) = (self.result_at(ra, i), self.result_at(rb, i)) {
-                            self.unify(x, y, map);
+                (Ty::Union(ms), _) if !ms.iter().any(|&m| matches!(self.get(m), Ty::Param(_))) => {
+                    // `[T] | table`: the members that can bind something try in turn.
+                    for m in ms {
+                        self.unify(m, actual, map);
+                    }
+                }
+                (Ty::Union(ms), _) => {
+                    // `T?` against a value: bind `T` to the value without nil.
+                    let non_param: Vec<_> = ms
+                        .iter()
+                        .copied()
+                        .filter(|&m| !matches!(self.get(m), Ty::Param(_)))
+                        .collect();
+                    if let Some(&p) = ms.iter().find(|&&m| matches!(self.get(m), Ty::Param(_))) {
+                        let rest: Vec<_> = self
+                            .members(actual)
+                            .into_iter()
+                            .filter(|m| !non_param.contains(m))
+                            .collect();
+                        if !rest.is_empty() {
+                            let r = self.union(&rest);
+                            self.unify(p, r, map);
                         }
                     }
                 }
+                (Ty::Nominal(a, aa), Ty::Nominal(b, ba)) if a == b => {
+                    for (x, y) in aa.into_iter().zip(ba) {
+                        self.unify(x, y, map);
+                    }
+                }
+                (Ty::Fn(fa), Ty::Fn(fb)) => {
+                    for (&x, &y) in fa.params.iter().zip(&fb.params) {
+                        self.unify(x, y, map);
+                    }
+                    if let (Some(ra), Some(rb)) = (&fa.results, &fb.results) {
+                        // Position by position, a `...T` tail standing for each position it covers.
+                        for i in 0..ra.len().max(rb.len()) {
+                            if let (Some(x), Some(y)) =
+                                (self.result_at(ra, i), self.result_at(rb, i))
+                            {
+                                self.unify(x, y, map);
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
-            _ => {}
-        }
+        })
     }
 
     pub(crate) fn display(&self, t: TypeId, names: &dyn Names) -> String {
-        let args = |args: &[TypeId]| {
-            if args.is_empty() {
-                String::new()
-            } else {
-                let a: Vec<_> = args.iter().map(|&a| self.display(a, names)).collect();
-                format!("<{}>", a.join(", "))
-            }
-        };
-        match self.get(t) {
-            Ty::Any => "any".into(),
-            Ty::Nil => "nil".into(),
-            Ty::Bool => "bool".into(),
-            Ty::Int => "int".into(),
-            Ty::Float => "float".into(),
-            Ty::Str => "string".into(),
-            Ty::Table => "table".into(),
-            Ty::Function => "function".into(),
-            Ty::Thread => "thread".into(),
-            Ty::Userdata => "userdata".into(),
-            Ty::Union(ms) => {
-                if t == self.number {
-                    return "number".into();
-                }
-                let has_nil = ms.contains(&self.nil);
-                let rest: Vec<_> = ms.iter().copied().filter(|&m| m != self.nil).collect();
-                let numeric = rest.contains(&self.int) && rest.contains(&self.float);
-                let mut parts: Vec<String> = Vec::new();
-                if numeric {
-                    parts.push("number".into());
-                }
-                for &m in &rest {
-                    if numeric && (m == self.int || m == self.float) {
-                        continue;
-                    }
-                    let s = self.display(m, names);
-                    parts.push(if matches!(self.get(m), Ty::Fn(_)) {
-                        format!("({s})")
-                    } else {
-                        s
-                    });
-                }
-                let body = parts.join(" | ");
-                match (has_nil, parts.len()) {
-                    (true, 1) => format!("{body}?"),
-                    (true, _) => format!("({body})?"),
-                    (false, _) => body,
-                }
-            }
-            Ty::Array(e) => format!("[{}]", self.display(*e, names)),
-            Ty::Map(k, v) => format!(
-                "#{{[{}]: {}}}",
-                self.display(*k, names),
-                self.display(*v, names)
-            ),
-            Ty::Record { fields, .. } => {
-                let f: Vec<_> = fields
-                    .iter()
-                    .map(|(n, t)| format!("{n}: {}", self.display(*t, names)))
-                    .collect();
-                if f.is_empty() {
-                    "#{}".into()
+        crate::deep(|| {
+            let args = |args: &[TypeId]| {
+                if args.is_empty() {
+                    String::new()
                 } else {
-                    format!("#{{ {} }}", f.join(", "))
+                    let a: Vec<_> = args.iter().map(|&a| self.display(a, names)).collect();
+                    format!("<{}>", a.join(", "))
                 }
-            }
-            Ty::Fn(f) => {
-                let mut ps: Vec<_> = f.params.iter().map(|&p| self.display(p, names)).collect();
-                if let Some(r) = f.rest {
-                    ps.push(format!("...{}", self.display(r, names)));
-                }
-                let ret = match &f.results {
-                    None => " -> any".to_string(),
-                    Some(rs) if rs.is_empty() => String::new(),
-                    Some(rs) if rs.len() == 1 => format!(" -> {}", self.display(rs[0], names)),
-                    Some(rs) => {
-                        let r: Vec<_> = rs.iter().map(|&r| self.display(r, names)).collect();
-                        format!(" -> ({})", r.join(", "))
+            };
+            match self.get(t) {
+                Ty::Any => "any".into(),
+                Ty::Nil => "nil".into(),
+                Ty::Bool => "bool".into(),
+                Ty::Int => "int".into(),
+                Ty::Float => "float".into(),
+                Ty::Str => "string".into(),
+                Ty::Table => "table".into(),
+                Ty::Function => "function".into(),
+                Ty::Thread => "thread".into(),
+                Ty::Userdata => "userdata".into(),
+                Ty::Union(ms) => {
+                    if t == self.number {
+                        return "number".into();
                     }
-                };
-                format!("fn({}){ret}", ps.join(", "))
+                    let has_nil = ms.contains(&self.nil);
+                    let rest: Vec<_> = ms.iter().copied().filter(|&m| m != self.nil).collect();
+                    let numeric = rest.contains(&self.int) && rest.contains(&self.float);
+                    let mut parts: Vec<String> = Vec::new();
+                    if numeric {
+                        parts.push("number".into());
+                    }
+                    for &m in &rest {
+                        if numeric && (m == self.int || m == self.float) {
+                            continue;
+                        }
+                        let s = self.display(m, names);
+                        parts.push(if matches!(self.get(m), Ty::Fn(_)) {
+                            format!("({s})")
+                        } else {
+                            s
+                        });
+                    }
+                    let body = parts.join(" | ");
+                    match (has_nil, parts.len()) {
+                        (true, 1) => format!("{body}?"),
+                        (true, _) => format!("({body})?"),
+                        (false, _) => body,
+                    }
+                }
+                Ty::Array(e) => format!("[{}]", self.display(*e, names)),
+                Ty::Map(k, v) => format!(
+                    "#{{[{}]: {}}}",
+                    self.display(*k, names),
+                    self.display(*v, names)
+                ),
+                Ty::Record { fields, .. } => {
+                    let f: Vec<_> = fields
+                        .iter()
+                        .map(|(n, t)| format!("{n}: {}", self.display(*t, names)))
+                        .collect();
+                    if f.is_empty() {
+                        "#{}".into()
+                    } else {
+                        format!("#{{ {} }}", f.join(", "))
+                    }
+                }
+                Ty::Fn(f) => {
+                    let mut ps: Vec<_> = f.params.iter().map(|&p| self.display(p, names)).collect();
+                    if let Some(r) = f.rest {
+                        ps.push(format!("...{}", self.display(r, names)));
+                    }
+                    let ret = match &f.results {
+                        None => " -> any".to_string(),
+                        Some(rs) if rs.is_empty() => String::new(),
+                        Some(rs) if rs.len() == 1 => format!(" -> {}", self.display(rs[0], names)),
+                        Some(rs) => {
+                            let r: Vec<_> = rs.iter().map(|&r| self.display(r, names)).collect();
+                            format!(" -> ({})", r.join(", "))
+                        }
+                    };
+                    format!("fn({}){ret}", ps.join(", "))
+                }
+                Ty::Nominal(id, a) => format!("{}{}", names.name(*id), args(a)),
+                Ty::Variant(id, a) => format!("{}{}", names.name(*id), args(a)),
+                Ty::Param(id) => names.name(*id),
+                Ty::Rest(t) => format!("...{}", self.display(*t, names)),
             }
-            Ty::Nominal(id, a) => format!("{}{}", names.name(*id), args(a)),
-            Ty::Variant(id, a) => format!("{}{}", names.name(*id), args(a)),
-            Ty::Param(id) => names.name(*id),
-            Ty::Rest(t) => format!("...{}", self.display(*t, names)),
-        }
+        })
     }
 }

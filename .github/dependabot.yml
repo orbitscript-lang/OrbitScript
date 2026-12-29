@@ -26,6 +26,9 @@ updates:
       # 3.x and later need a newer Rust than the 1.75 MSRV (DEPS.md).
       - dependency-name: libffi-sys
         versions: ['>= 3']
+      # Later versions need a newer Rust than the 1.75 MSRV (DEPS.md).
+      - dependency-name: psm
+        versions: ['> 0.1.28']
 
   - package-ecosystem: npm
     directory: /editors/vscode

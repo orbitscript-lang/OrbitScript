@@ -1617,7 +1617,7 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
             );
             lx.done()
         });
-        self.stmt(inner)
+        self.start(Task::Stmts(std::slice::from_ref(inner)))
     }
 
     /// `{__close = function(box) box[1]() end}`, the metatable `scope` actions share (built in

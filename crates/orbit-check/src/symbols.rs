@@ -113,6 +113,11 @@ pub(crate) struct StructLit {
     pub fields: Vec<(String, Span, Span)>,
 }
 
+/// How many levels of items an outline shows; it leaves out items nested deeper. The language
+/// server sends an outline as JSON, which `std.json` writes at most 128 levels deep, two for each
+/// level of items.
+const MAX_OUTLINE_DEPTH: u32 = 50;
+
 /// Everything the checker knows about one module after checking it.
 #[derive(Debug, Default)]
 pub(crate) struct Module {
@@ -192,9 +197,11 @@ impl Module {
             file: FileId,
             of: Option<u32>,
             children: &HashMap<Option<u32>, Vec<u32>>,
+            depth: u32,
         ) -> Vec<DocumentSymbol> {
-            let Some(list) = children.get(&of) else {
-                return Vec::new();
+            let list = match children.get(&of) {
+                Some(list) if depth < MAX_OUTLINE_DEPTH => list,
+                _ => return Vec::new(),
             };
             let mut out: Vec<DocumentSymbol> = list
                 .iter()
@@ -206,13 +213,13 @@ impl Module {
                         kind: s.kind,
                         span: s.span,
                         full: s.full,
-                        children: build(m, file, Some(i), children),
+                        children: build(m, file, Some(i), children, depth + 1),
                     }
                 })
                 .collect();
             out.sort_by_key(|d| d.full.start);
             out
         }
-        build(self, file, None, &children)
+        build(self, file, None, &children, 0)
     }
 }
