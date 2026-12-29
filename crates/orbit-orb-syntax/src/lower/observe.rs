@@ -23,9 +23,9 @@ use crate::ast;
 /// the syntax tree's lifetime: the observer may keep the nodes it is given.
 ///
 /// Every method has an empty default, so an observer implements what it uses.
-pub trait Observer<'a> {
+pub trait Observer<'a>: 'a {
     /// The observer's handle for something a name can stand for.
-    type Sym: Copy;
+    type Sym: Copy + 'a;
 
     /// The handle for a name with nothing behind it: `self`, or a name that didn't resolve.
     const NOTHING: Self::Sym;

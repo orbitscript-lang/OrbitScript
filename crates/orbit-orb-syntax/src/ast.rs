@@ -412,46 +412,40 @@ impl Expr {
     }
 }
 
-impl ExprKind {
-    /// [`Expr::chain_lhs`], or an `if`'s `else` (`else if` chains nest to the right), taken
-    /// out; the rest is dropped.
-    fn into_spine(self) -> Option<Box<Expr>> {
-        match self {
-            ExprKind::Path { base: lhs, .. }
-            | ExprKind::Field { obj: lhs, .. }
-            | ExprKind::Index { obj: lhs, .. }
-            | ExprKind::Call { callee: lhs, .. }
-            | ExprKind::MethodCall { obj: lhs, .. }
-            | ExprKind::Binary { lhs, .. }
-            | ExprKind::As { expr: lhs, .. }
-            | ExprKind::Try(lhs) => Some(lhs),
-            ExprKind::If { else_, .. } => else_,
-            _ => None,
+// Dropping a deeply nested program must not overflow the native stack: every way a tree can nest
+// goes through one of these.
+
+impl Drop for Expr {
+    fn drop(&mut self) {
+        if !self.kind.is_leaf() {
+            orbit_hir::drop_nested(&mut self.kind, ExprKind::Nil);
         }
     }
 }
 
-/// How many links a chain has before dropping it takes a loop.
-const SHORT_CHAIN: usize = 16;
-
-impl Drop for Expr {
-    /// Drops a long chain's links (and a long `else if` chain's branches) one at a time, as
-    /// [`Expr::chain_lhs`] explains. A short one drops as usual, which is cheaper.
+impl Drop for Stmt {
     fn drop(&mut self) {
-        let mut link: &Expr = self;
-        for _ in 0..SHORT_CHAIN {
-            let next = match &link.kind {
-                ExprKind::If { else_, .. } => else_.as_deref(),
-                _ => link.chain_lhs(),
-            };
-            match next {
-                Some(next) => link = next,
-                None => return,
-            }
+        if matches!(self.kind, StmtKind::Item(_) | StmtKind::Scope(_)) {
+            orbit_hir::drop_nested(&mut self.kind, StmtKind::Error);
         }
-        let mut kind = std::mem::replace(&mut self.kind, ExprKind::Nil);
-        while let Some(mut next) = kind.into_spine() {
-            kind = std::mem::replace(&mut next.kind, ExprKind::Nil);
+    }
+}
+
+impl Drop for Type {
+    fn drop(&mut self) {
+        if self.kind.is_some() {
+            orbit_hir::drop_nested(&mut self.kind, None);
+        }
+    }
+}
+
+impl Drop for Pat {
+    fn drop(&mut self) {
+        if matches!(
+            self.kind,
+            PatKind::Or(_) | PatKind::Tuple(_) | PatKind::Struct { .. }
+        ) {
+            orbit_hir::drop_nested(&mut self.kind, PatKind::Wild);
         }
     }
 }
@@ -580,6 +574,24 @@ pub enum ExprKind {
 }
 
 impl ExprKind {
+    /// Whether the expression holds no other nodes.
+    fn is_leaf(&self) -> bool {
+        matches!(
+            self,
+            ExprKind::Nil
+                | ExprKind::True
+                | ExprKind::False
+                | ExprKind::Int(_)
+                | ExprKind::Float(_)
+                | ExprKind::Str(_)
+                | ExprKind::Name(_)
+                | ExprKind::SelfValue
+                | ExprKind::SelfType
+                | ExprKind::Continue { .. }
+                | ExprKind::Error
+        )
+    }
+
     /// Whether the expression ends in a block, so it can stand as a statement without `;`.
     pub fn is_block_like(&self) -> bool {
         matches!(

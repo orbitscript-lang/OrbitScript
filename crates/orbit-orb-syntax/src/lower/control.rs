@@ -1,12 +1,13 @@
 //! `if`, `match`, loops, `break` and `continue`.
 
 use orbit_hir as hir;
-use orbit_hir::{BlockId, ExprId, LabelId, LocalId, LocalKind, Span, StmtId};
+use orbit_hir::{BlockId, ExprId, LabelId, LocalId, LocalKind, Span};
 
 use super::expr::Part;
 use super::mode::{Mode, Reporter};
 use super::observe::{Local, Observer};
 use super::pattern::Access;
+use super::walk::{Step, Task};
 use super::{Dest, LResult, LoopCtx, Lowerer};
 use crate::ast::{self, ExprKind as K};
 use crate::code;
@@ -22,67 +23,82 @@ struct RangeHeader<'a> {
     span: Span,
 }
 
+/// A `match` whose arms are being lowered.
+struct Match<'a> {
+    /// The arms still to come.
+    arms: &'a [ast::Arm],
+    /// The values the patterns match.
+    subjects: Vec<LocalId>,
+    dest: Dest,
+    span: Span,
+    /// The end of the `match`, when some arm has a guard.
+    done: Option<LabelId>,
+    /// The arms with a test, when none has a guard.
+    tested: Vec<(ExprId, BlockId)>,
+    /// The first arm that always matches.
+    catch_all: Option<BlockId>,
+}
+
 impl<'a, M: Mode<'a>> Lowerer<'a, M> {
-    pub(super) fn if_expr(
-        &mut self,
-        e: &'a ast::Expr,
-        dest: &Dest,
-        out: &mut Vec<StmtId>,
-    ) -> LResult<()> {
+    pub(super) fn if_expr(&mut self, e: &'a ast::Expr, dest: Dest) -> LResult<Step> {
         let K::If { cond, then, else_ } = &e.kind else {
             unreachable!("an `if`")
         };
-        let c = self.expr(cond, out)?;
-        self.if_chain(c, then, else_.as_deref(), e.span, dest, out)
+        let else_ = else_.as_deref();
+        self.expr(cond, move |lx, c| {
+            lx.if_arm(Vec::new(), c, then, else_, e.span, dest)
+        })
     }
 
-    /// An `if` whose first condition is already lowered. Further `else if` arms join the same
-    /// HIR `If` unless their condition needs statements, which then go in the `else` block.
-    fn if_chain(
+    /// The arm of an `if` whose condition is lowered, and those after it. Further `else if`
+    /// arms join the same HIR `If` unless their condition needs statements, which then go in
+    /// the `else` block.
+    fn if_arm(
         &mut self,
+        mut arms: Vec<(ExprId, BlockId)>,
         cond: ExprId,
         then: &'a ast::Block,
-        mut else_: Option<&'a ast::Expr>,
+        else_: Option<&'a ast::Expr>,
         span: Span,
-        dest: &Dest,
-        out: &mut Vec<StmtId>,
-    ) -> LResult<()> {
-        let mut arms = vec![(cond, self.block(then, dest)?)];
-        let mut else_block = None;
-        while let Some(e) = else_ {
+        dest: Dest,
+    ) -> LResult<Step> {
+        self.block(then, dest, move |lx, then| {
+            arms.push((cond, then));
+            let Some(e) = else_ else {
+                return lx.end_if(arms, None, span);
+            };
             match &e.kind {
-                K::If {
-                    cond,
-                    then,
-                    else_: next,
-                } => {
-                    let mut pre = Vec::new();
-                    let c = self.expr(cond, &mut pre)?;
-                    if pre.is_empty() {
-                        arms.push((c, self.block(then, dest)?));
-                        else_ = next.as_deref();
-                    } else {
-                        self.if_chain(c, then, next.as_deref(), e.span, dest, &mut pre)?;
-                        else_block = Some(self.new_block(pre, e.span));
-                        else_ = None;
-                    }
+                K::If { cond, then, else_ } => {
+                    let else_ = else_.as_deref();
+                    lx.open_list();
+                    lx.expr(cond, move |lx, c| {
+                        if lx.out.is_empty() {
+                            lx.close_list();
+                            return lx.if_arm(arms, c, then, else_, span, dest);
+                        }
+                        lx.then(move |lx| {
+                            let block = lx.close_block(e.span);
+                            lx.end_if(arms, Some(block), span)
+                        });
+                        lx.if_arm(Vec::new(), c, then, else_, e.span, dest)
+                    })
                 }
                 K::Block(b) => {
-                    else_block = Some(self.block(b, dest)?);
-                    else_ = None;
+                    lx.block(b, dest, move |lx, block| lx.end_if(arms, Some(block), span))
                 }
                 _ => unreachable!("`else` is a block or an `if`"),
             }
-        }
-        self.push(
-            out,
-            hir::StmtKind::If {
-                arms,
-                else_: else_block,
-            },
-            span,
-        );
-        Ok(())
+        })
+    }
+
+    fn end_if(
+        &mut self,
+        arms: Vec<(ExprId, BlockId)>,
+        else_: Option<BlockId>,
+        span: Span,
+    ) -> LResult<Step> {
+        self.push(hir::StmtKind::If { arms, else_ }, span);
+        self.done()
     }
 
     pub(super) fn match_expr(
@@ -90,116 +106,109 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
         scrutinee: &'a ast::Expr,
         arms: &'a [ast::Arm],
         span: Span,
-        dest: &Dest,
-        out: &mut Vec<StmtId>,
-    ) -> LResult<()> {
+        dest: Dest,
+    ) -> LResult<Step> {
         // A tuple pattern matches several results of the scrutinee.
         let width = arms.iter().map(|a| tuple_width(&a.pat)).max().unwrap_or(1);
-        let mut stmts = Vec::new();
-        let values = if width > 1 {
-            self.values(scrutinee, &mut stmts)?
-        } else {
-            vec![self.single(scrutinee, &mut stmts)?].into()
-        };
-        let subjects: Vec<LocalId> = (0..width)
-            .map(|_| self.new_local(None, scrutinee.span, LocalKind::Hidden))
-            .collect();
-        self.push(
-            &mut stmts,
-            hir::StmtKind::Let {
-                locals: subjects.clone(),
-                values,
-            },
-            scrutinee.span,
-        );
-
-        if arms.iter().all(|a| a.guard.is_none()) {
-            // An `if` chain, the first catch-all arm (if any) as its `else`.
-            let mut hir_arms = Vec::new();
-            let mut else_block = None;
-            for (i, arm) in arms.iter().enumerate() {
-                let test = self.arm_test(&arm.pat, &subjects)?;
-                let block = self.arm_body(arm, &subjects, dest, None)?;
-                match test {
-                    Some(t) => hir_arms.push((t, block)),
-                    None => {
-                        else_block = Some(block);
-                        self.unreached_arms(&arms[i + 1..], &subjects, dest)?;
-                        break;
-                    }
-                }
-            }
-            if else_block.is_none() {
-                let mut fail = Vec::new();
-                self.no_match(subjects[0], span, &mut fail);
-                else_block = Some(self.new_block(fail, span));
-            }
-            if hir_arms.is_empty() {
-                let b = else_block.expect("catch-all");
-                self.push(&mut stmts, hir::StmtKind::Block(b), span);
-            } else {
-                self.push(
-                    &mut stmts,
-                    hir::StmtKind::If {
-                        arms: hir_arms,
-                        else_: else_block,
-                    },
-                    span,
-                );
-            }
-        } else {
+        self.open_list();
+        let start = move |lx: &mut Self, values| {
+            let subjects: Vec<LocalId> = (0..width)
+                .map(|_| lx.new_local(None, scrutinee.span, LocalKind::Hidden))
+                .collect();
+            let locals = subjects.clone();
+            lx.push(hir::StmtKind::Let { locals, values }, scrutinee.span);
             // With guards, an arm whose guard fails falls through to the next arm: each arm
             // jumps to the end once its body has run.
-            let name = self.syms.result;
-            let done = self.f().add_label(hir::Label { name, span });
-            let mut catch_all = false;
-            for (i, arm) in arms.iter().enumerate() {
-                let test = self.arm_test(&arm.pat, &subjects)?;
-                let block = self.arm_body(arm, &subjects, dest, Some(done))?;
-                match test {
-                    Some(t) => self.push(
-                        &mut stmts,
-                        hir::StmtKind::If {
-                            arms: vec![(t, block)],
-                            else_: None,
-                        },
-                        arm.span,
-                    ),
-                    None => {
-                        self.push(&mut stmts, hir::StmtKind::Block(block), arm.span);
-                        if arm.guard.is_none() {
-                            catch_all = true;
-                            self.unreached_arms(&arms[i + 1..], &subjects, dest)?;
-                            break;
-                        }
-                    }
-                }
-            }
-            if !catch_all {
-                self.no_match(subjects[0], span, &mut stmts);
-            }
-            self.push(&mut stmts, hir::StmtKind::Label(done), span);
+            let guards = arms.iter().any(|a| a.guard.is_some());
+            let done = guards.then(|| {
+                let name = lx.syms.result;
+                lx.f().add_label(hir::Label { name, span })
+            });
+            lx.next_arm(Match {
+                arms,
+                subjects,
+                dest,
+                span,
+                done,
+                tested: Vec::new(),
+                catch_all: None,
+            })
+        };
+        if width > 1 {
+            self.values(scrutinee, start)
+        } else {
+            self.single(scrutinee, move |lx, v| start(lx, vec![v].into()))
         }
-        let block = self.new_block(stmts, span);
-        self.push(out, hir::StmtKind::Block(block), span);
-        Ok(())
     }
 
+    /// The arms of a `match` still to be lowered, then its end.
+    ///
     /// The arms after one that always matches never run, and the compiler drops them unread.
     /// A collecting walk reads them, for their errors and their names.
-    fn unreached_arms(
-        &mut self,
-        arms: &'a [ast::Arm],
-        subjects: &[LocalId],
-        dest: &Dest,
-    ) -> LResult<()> {
-        if M::Reporter::RECOVERS {
-            for arm in arms {
-                self.arm_test(&arm.pat, subjects)?;
-                self.arm_body(arm, subjects, dest, None)?;
+    fn next_arm(&mut self, mut m: Match<'a>) -> LResult<Step> {
+        let unreached = m.catch_all.is_some();
+        let arm = match m.arms.split_first() {
+            Some((arm, rest)) if !unreached || M::Reporter::RECOVERS => {
+                m.arms = rest;
+                arm
             }
+            _ => return self.end_match(m),
+        };
+        let test = self.arm_test(&arm.pat, &m.subjects)?;
+        self.open_scope(arm.span);
+        self.open_list();
+        self.arm_binds(&arm.pat, &m.subjects)?;
+        let done = m.done.filter(|_| !unreached);
+        self.arm_body(arm, m.dest, done, move |lx, block| {
+            match test {
+                _ if unreached => {}
+                Some(t) if m.done.is_some() => {
+                    let arms = vec![(t, block)];
+                    lx.push(hir::StmtKind::If { arms, else_: None }, arm.span);
+                }
+                Some(t) => m.tested.push((t, block)),
+                None if m.done.is_some() => {
+                    lx.push(hir::StmtKind::Block(block), arm.span);
+                    if arm.guard.is_none() {
+                        m.catch_all = Some(block);
+                    }
+                }
+                None => m.catch_all = Some(block),
+            }
+            lx.next_arm(m)
+        })
+    }
+
+    fn end_match(&mut self, m: Match<'a>) -> LResult<Step> {
+        let span = m.span;
+        if let Some(done) = m.done {
+            if m.catch_all.is_none() {
+                self.no_match(m.subjects[0], span);
+            }
+            self.push(hir::StmtKind::Label(done), span);
+        } else {
+            // An `if` chain, the first catch-all arm (if any) as its `else`.
+            let else_ = match m.catch_all {
+                Some(block) => block,
+                None => {
+                    self.open_list();
+                    self.no_match(m.subjects[0], span);
+                    self.close_block(span)
+                }
+            };
+            let kind = if m.tested.is_empty() {
+                hir::StmtKind::Block(else_)
+            } else {
+                hir::StmtKind::If {
+                    arms: m.tested,
+                    else_: Some(else_),
+                }
+            };
+            self.push(kind, span);
         }
-        Ok(())
+        let block = self.close_block(span);
+        self.push(hir::StmtKind::Block(block), span);
+        self.done()
     }
 
     /// The test for an arm's pattern (`None` if it always matches).
@@ -258,56 +267,57 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
         self.pattern_test(pat, &Access::Local(subjects[0]))
     }
 
-    /// An arm's bindings, guard and body. With `done`, the body jumps there when it finishes.
+    /// Declares what an arm's pattern binds.
+    fn arm_binds(&mut self, pat: &'a ast::Pat, subjects: &[LocalId]) -> LResult<()> {
+        let mut binds = Vec::new();
+        if let ast::PatKind::Tuple(items) = &pat.kind {
+            for (item, &s) in items.iter().zip(subjects) {
+                self.pattern_binds(item, &Access::Local(s), &mut binds)?;
+            }
+        } else {
+            self.pattern_binds(pat, &Access::Local(subjects[0]), &mut binds)?;
+        }
+        self.emit_binds(binds, None);
+        Ok(())
+    }
+
+    /// An arm's guard and body, in the scope and the statement list opened for it, which end
+    /// here. With `done`, the body jumps there when it finishes.
     fn arm_body(
         &mut self,
         arm: &'a ast::Arm,
-        subjects: &[LocalId],
-        dest: &Dest,
+        dest: Dest,
         done: Option<LabelId>,
-    ) -> LResult<BlockId> {
-        self.open_scope(arm.span);
-        let mut stmts = Vec::new();
-        let result = (|| {
-            let mut binds = Vec::new();
-            if let ast::PatKind::Tuple(items) = &arm.pat.kind {
-                for (item, &s) in items.iter().zip(subjects) {
-                    self.pattern_binds(item, &Access::Local(s), &mut binds)?;
-                }
-            } else {
-                self.pattern_binds(&arm.pat, &Access::Local(subjects[0]), &mut binds)?;
-            }
-            self.emit_binds(binds, None, &mut stmts);
-            let mut body = Vec::new();
-            self.tail(&arm.body, dest, &mut body)?;
+        then: impl FnOnce(&mut Self, BlockId) -> LResult<Step> + 'a,
+    ) -> LResult<Step> {
+        self.then(move |lx| {
+            lx.close_scope(arm.span);
+            let block = lx.close_block(arm.span);
+            then(lx, block)
+        });
+        self.open_list();
+        self.then(move |lx| {
             if let Some(done) = done {
-                self.push(&mut body, hir::StmtKind::Goto(done), arm.span);
+                lx.push(hir::StmtKind::Goto(done), arm.span);
             }
-            match &arm.guard {
-                Some(g) => {
-                    let c = self.expr(g, &mut stmts)?;
-                    let block = self.new_block(body, arm.body.span);
-                    self.push(
-                        &mut stmts,
-                        hir::StmtKind::If {
-                            arms: vec![(c, block)],
-                            else_: None,
-                        },
-                        arm.span,
-                    );
-                }
-                None => stmts.extend(body),
-            }
-            Ok(())
-        })();
-        self.close_scope(&mut stmts, arm.span);
-        result?;
-        Ok(self.new_block(stmts, arm.span))
+            let body = lx.close_list();
+            let Some(guard) = &arm.guard else {
+                lx.out.extend(body);
+                return lx.done();
+            };
+            lx.expr(guard, move |lx, c| {
+                let block = lx.new_block(body, arm.body.span);
+                let arms = vec![(c, block)];
+                lx.push(hir::StmtKind::If { arms, else_: None }, arm.span);
+                lx.done()
+            })
+        });
+        self.start(Task::Tail(&arm.body, dest))
     }
 
     /// `error("no match arm for value of type " .. <name>)`, the name being the value's
     /// `__name` or its Lua type.
-    fn no_match(&mut self, subject: LocalId, span: Span, out: &mut Vec<StmtId>) {
+    fn no_match(&mut self, subject: LocalId, span: Span) {
         let s = self.local_expr(subject, span);
         let mt = self.call_global(self.syms.getmetatable, vec![s], span);
         let empty = self.add_expr(hir::ExprKind::Table(Vec::new()), span);
@@ -334,7 +344,7 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
             span,
         );
         let call = self.call_global(self.syms.error, vec![msg], span);
-        self.push(out, hir::StmtKind::Eval(call), span);
+        self.push(hir::StmtKind::Eval(call), span);
     }
 
     // ---- loops --------------------------------------------------------------------------------
@@ -346,75 +356,75 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
         cond: Option<&'a ast::Expr>,
         body: &'a ast::Block,
         span: Span,
-        dest: &Dest,
-        out: &mut Vec<StmtId>,
-    ) -> LResult<()> {
-        let is_loop = cond.is_none();
+        dest: Dest,
+    ) -> LResult<Step> {
         // The loop's own statements: a condition that needs statements is checked inside.
-        let mut pre = Vec::new();
-        let cond = match cond {
-            None => self.add_expr(hir::ExprKind::Bool(true), span),
-            Some(c) => self.expr(c, &mut pre)?,
+        self.open_list();
+        let is_loop = cond.is_none();
+        let start = move |lx: &mut Self, mut cond| {
+            lx.cur().loops.push(LoopCtx {
+                label: label.map(|l| l.sym),
+                is_loop,
+                dest,
+                brk: None,
+                cont: None,
+            });
+            if !lx.out.is_empty() {
+                let not = lx.add_expr(
+                    hir::ExprKind::Unary {
+                        op: hir::UnOp::Not,
+                        expr: cond,
+                    },
+                    span,
+                );
+                lx.open_list();
+                lx.push(hir::StmtKind::Break, span);
+                let brk = lx.close_block(span);
+                lx.push(
+                    hir::StmtKind::If {
+                        arms: vec![(not, brk)],
+                        else_: None,
+                    },
+                    span,
+                );
+                cond = lx.add_expr(hir::ExprKind::Bool(true), span);
+            }
+            lx.block(body, Dest::Discard, move |lx, inner| {
+                let (body, brk) = lx.end_loop(inner, body.span);
+                lx.push(hir::StmtKind::While { cond, body }, span);
+                lx.break_label(brk, span)
+            })
         };
-        self.cur().loops.push(LoopCtx {
-            label: label.map(|l| l.sym),
-            is_loop,
-            dest: dest.clone(),
-            brk: None,
-            cont: None,
-        });
-        let (cond, mut body_stmts) = if pre.is_empty() {
-            (cond, Vec::new())
-        } else {
-            let not = self.add_expr(
-                hir::ExprKind::Unary {
-                    op: hir::UnOp::Not,
-                    expr: cond,
-                },
-                span,
-            );
-            let mut brk = Vec::new();
-            self.push(&mut brk, hir::StmtKind::Break, span);
-            let brk = self.new_block(brk, span);
-            self.push(
-                &mut pre,
-                hir::StmtKind::If {
-                    arms: vec![(not, brk)],
-                    else_: None,
-                },
-                span,
-            );
-            let t = self.add_expr(hir::ExprKind::Bool(true), span);
-            (t, pre)
-        };
-        let inner = self.block(body, &Dest::Discard);
-        let ctx = self.cur().loops.pop().expect("loop");
-        let inner = inner?;
-        let body = self.loop_body(inner, ctx.cont, &mut body_stmts, body.span);
-        self.push(out, hir::StmtKind::While { cond, body }, span);
-        if let Some(brk) = ctx.brk {
-            self.push(out, hir::StmtKind::Label(brk), span);
+        match cond {
+            None => {
+                let always = self.add_expr(hir::ExprKind::Bool(true), span);
+                start(self, always)
+            }
+            Some(c) => self.expr(c, start),
         }
-        Ok(())
     }
 
-    /// A loop's HIR body: `pre` statements, then the source body, then the `continue` label.
-    fn loop_body(
-        &mut self,
-        inner: BlockId,
-        cont: Option<LabelId>,
-        pre: &mut Vec<StmtId>,
-        span: Span,
-    ) -> BlockId {
-        if pre.is_empty() && cont.is_none() {
-            return inner;
+    /// Ends the innermost loop. Gives its HIR body (the statements of the list opened for it,
+    /// which ends here, then the source body `inner`, then the `continue` label), and the label
+    /// its `break`s jump to, which goes after the loop.
+    fn end_loop(&mut self, inner: BlockId, span: Span) -> (BlockId, Option<LabelId>) {
+        let ctx = self.cur().loops.pop().expect("loop");
+        if self.out.is_empty() && ctx.cont.is_none() {
+            self.close_list();
+            return (inner, ctx.brk);
         }
-        let mut stmts = std::mem::take(pre);
-        self.push(&mut stmts, hir::StmtKind::Block(inner), span);
-        if let Some(cont) = cont {
-            self.push(&mut stmts, hir::StmtKind::Label(cont), span);
+        self.push(hir::StmtKind::Block(inner), span);
+        if let Some(cont) = ctx.cont {
+            self.push(hir::StmtKind::Label(cont), span);
         }
-        self.new_block(stmts, span)
+        (self.close_block(span), ctx.brk)
+    }
+
+    fn break_label(&mut self, brk: Option<LabelId>, span: Span) -> LResult<Step> {
+        if let Some(brk) = brk {
+            self.push(hir::StmtKind::Label(brk), span);
+        }
+        self.done()
     }
 
     pub(super) fn for_(
@@ -424,8 +434,7 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
         iter: &'a ast::Expr,
         body: &'a ast::Block,
         span: Span,
-        out: &mut Vec<StmtId>,
-    ) -> LResult<()> {
+    ) -> LResult<Step> {
         let header = self.range_header(iter)?;
         // After an error in the pattern, the names it meant to bind are declared in the loop
         // as plain variables.
@@ -480,82 +489,17 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
         };
         // The loop variables' scope, as the observer is told of it.
         let extent = pat.span.to(body.span);
-        let loop_var = |name: ast::Name| Local {
+        let loop_var = move |name: ast::Name| Local {
             full: name.span,
             let_end: None,
             def: None,
         };
 
-        let (kind, brk) = match header {
-            Some(h) => {
-                let mut parts = vec![Part::Expr(h.start), Part::Expr(h.end)];
-                if let Some(s) = h.step {
-                    parts.push(Part::Expr(s));
-                }
-                let (mut ids, _) = self.parts(&parts, out)?;
-                let (start, limit) = if h.rev {
-                    // Counting down from the end: the start is evaluated first, as written.
-                    let first = self.stable(ids[0], out);
-                    let end = if h.inclusive {
-                        ids[1]
-                    } else {
-                        // `(a..b).rev()` counts down from `b - 1`, as Rust's does.
-                        let one = self.add_expr(hir::ExprKind::Int(1), h.span);
-                        self.add_expr(
-                            hir::ExprKind::Binary {
-                                op: hir::BinOp::Sub,
-                                lhs: ids[1],
-                                rhs: one,
-                            },
-                            h.span,
-                        )
-                    };
-                    (end, first)
-                } else {
-                    (ids[0], ids[1])
-                };
-                let step = match (h.rev, ids.get_mut(2)) {
-                    (false, Some(s)) => Some(*s),
-                    (false, None) => None,
-                    (true, None) => Some(self.add_expr(hir::ExprKind::Int(-1), h.span)),
-                    (true, Some(s)) => Some(self.add_expr(
-                        hir::ExprKind::Unary {
-                            op: hir::UnOp::Neg,
-                            expr: *s,
-                        },
-                        h.span,
-                    )),
-                };
-                self.open_scope(extent);
-                self.declare_recovered(&recovered);
-                let var = self.new_local(
-                    names[0].map(|n| n.sym),
-                    names[0].map_or(pat.span, |n| n.span),
-                    LocalKind::ForControl,
-                );
-                if let Some(n) = names[0] {
-                    let id = self.observer.local(n, loop_var(n));
-                    self.bind_local(n.sym, var, false, id);
-                }
-                let body = self.for_body(label, body);
-                let mut none = Vec::new();
-                self.close_scope(&mut none, span);
-                let (body, brk) = body?;
-                let kind = hir::StmtKind::NumericFor {
-                    var,
-                    start,
-                    limit,
-                    step,
-                    exclusive: !h.inclusive && !h.rev,
-                    body,
-                };
-                (kind, brk)
-            }
-            None => {
-                let iter = self.values(iter, out)?;
-                let hidden = [(); 4].map(|_| self.new_local(None, span, LocalKind::Hidden));
-                self.open_scope(extent);
-                self.declare_recovered(&recovered);
+        let Some(h) = header else {
+            return self.values(iter, move |lx, iter| {
+                let hidden = [(); 4].map(|_| lx.new_local(None, span, LocalKind::Hidden));
+                lx.open_scope(extent);
+                lx.declare_recovered(&recovered);
                 let mut vars = Vec::with_capacity(names.len());
                 for (i, n) in names.iter().enumerate() {
                     // Only the first variable is the control variable (as in Lua 5.5); all
@@ -566,48 +510,102 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
                         LocalKind::Normal
                     };
                     let local =
-                        self.new_local(n.map(|n| n.sym), n.map_or(pat.span, |n| n.span), kind);
+                        lx.new_local(n.map(|n| n.sym), n.map_or(pat.span, |n| n.span), kind);
                     if let Some(n) = *n {
-                        let id = self.observer.local(n, loop_var(n));
-                        self.bind_local(n.sym, local, false, id);
+                        let id = lx.observer.local(n, loop_var(n));
+                        lx.bind_local(n.sym, local, false, id);
                     }
                     vars.push(local);
                 }
-                let body = self.for_body(label, body);
-                let mut none = Vec::new();
-                self.close_scope(&mut none, span);
-                let (body, brk) = body?;
-                let kind = hir::StmtKind::GenericFor {
+                lx.for_body(label, body, span, move |body| hir::StmtKind::GenericFor {
                     vars,
                     iter,
                     hidden,
                     body,
-                };
-                (kind, brk)
-            }
+                })
+            });
         };
-        self.push(out, kind, span);
-        if let Some(brk) = brk {
-            self.push(out, hir::StmtKind::Label(brk), span);
+        let mut parts = vec![Part::Expr(h.start), Part::Expr(h.end)];
+        parts.extend(h.step.map(Part::Expr));
+        self.parts(parts, move |lx, ids| {
+            let (start, limit, step) = lx.range_bounds(&h, &ids);
+            lx.open_scope(extent);
+            lx.declare_recovered(&recovered);
+            let var = lx.new_local(
+                names[0].map(|n| n.sym),
+                names[0].map_or(pat.span, |n| n.span),
+                LocalKind::ForControl,
+            );
+            if let Some(n) = names[0] {
+                let id = lx.observer.local(n, loop_var(n));
+                lx.bind_local(n.sym, var, false, id);
+            }
+            let exclusive = !h.inclusive && !h.rev;
+            lx.for_body(label, body, span, move |body| hir::StmtKind::NumericFor {
+                var,
+                start,
+                limit,
+                step,
+                exclusive,
+                body,
+            })
+        })
+    }
+
+    /// The start, limit and step of a numeric `for`, from the lowered operands of its header.
+    fn range_bounds(
+        &mut self,
+        h: &RangeHeader<'a>,
+        ids: &[ExprId],
+    ) -> (ExprId, ExprId, Option<ExprId>) {
+        let step = ids.get(2).copied();
+        if !h.rev {
+            return (ids[0], ids[1], step);
         }
-        Ok(())
+        // Counting down from the end: the start is evaluated first, as written.
+        let first = self.stable(ids[0]);
+        let end = if h.inclusive {
+            ids[1]
+        } else {
+            // `(a..b).rev()` counts down from `b - 1`, as Rust's does.
+            let one = self.add_expr(hir::ExprKind::Int(1), h.span);
+            self.add_expr(
+                hir::ExprKind::Binary {
+                    op: hir::BinOp::Sub,
+                    lhs: ids[1],
+                    rhs: one,
+                },
+                h.span,
+            )
+        };
+        let step = match step {
+            None => hir::ExprKind::Int(-1),
+            Some(expr) => hir::ExprKind::Unary {
+                op: hir::UnOp::Neg,
+                expr,
+            },
+        };
+        let step = self.add_expr(step, h.span);
+        (end, first, Some(step))
     }
 
     /// Declares in the loop's scope the names of the patterns it couldn't have as loop
     /// variables. Only a collecting walk has any, and its HIR is dropped.
     fn declare_recovered(&mut self, pats: &[&'a ast::Pat]) {
-        let mut dropped = Vec::new();
         for pat in pats {
-            self.declare_pattern_names(pat, None, &mut dropped);
+            self.declare_pattern_names(pat, None);
         }
     }
 
-    /// A `for` loop's body, and the label its `break`s jump to, which goes after the loop.
+    /// A `for` loop's body, and the label its `break`s jump to, which goes after the loop. The
+    /// scope of the loop's variables ends with it.
     fn for_body(
         &mut self,
         label: Option<ast::Name>,
         body: &'a ast::Block,
-    ) -> LResult<(BlockId, Option<LabelId>)> {
+        span: Span,
+        kind: impl FnOnce(BlockId) -> hir::StmtKind + 'a,
+    ) -> LResult<Step> {
         self.cur().loops.push(LoopCtx {
             label: label.map(|l| l.sym),
             is_loop: false,
@@ -615,14 +613,13 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
             brk: None,
             cont: None,
         });
-        let inner = self.block(body, &Dest::Discard);
-        let ctx = self.cur().loops.pop().expect("loop");
-        let inner = inner?;
-        let mut pre = Vec::new();
-        Ok((
-            self.loop_body(inner, ctx.cont, &mut pre, body.span),
-            ctx.brk,
-        ))
+        self.open_list();
+        self.block(body, Dest::Discard, move |lx, inner| {
+            let (body, brk) = lx.end_loop(inner, body.span);
+            lx.close_scope(span);
+            lx.push(kind(body), span);
+            lx.break_label(brk, span)
+        })
     }
 
     /// Recognises a numeric `for` header.
@@ -746,51 +743,52 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
         label: Option<ast::Name>,
         value: Option<&'a ast::Expr>,
         span: Span,
-        out: &mut Vec<StmtId>,
-    ) -> LResult<()> {
+    ) -> LResult<Step> {
         let Some(i) = self.find_loop(label, span, "break")? else {
-            return value.map_or(Ok(()), |v| self.only_check(v));
+            return match value {
+                Some(v) => self.only_check(v),
+                None => self.done(),
+            };
         };
-        if let Some(v) = value {
-            if !self.cur().loops[i].is_loop {
-                self.report(
-                    v.span,
-                    code::BREAK_VALUE,
-                    "`break` with a value is only allowed in `loop`",
-                )?;
-                return self.only_check(v);
+        let leave = move |lx: &mut Self| {
+            if i + 1 == lx.cur().loops.len() {
+                lx.push(hir::StmtKind::Break, span);
+            } else {
+                let label = lx.loop_label(i, true, span);
+                lx.push(hir::StmtKind::Goto(label), span);
             }
-            let dest = self.cur().loops[i].dest.clone();
-            match dest {
-                Dest::Return => {
-                    // The loop is the function's result: returning is the same as breaking.
-                    let values = self.values(v, out)?;
-                    self.push(out, hir::StmtKind::Return(values), span);
-                    return Ok(());
-                }
-                dest => self.tail(v, &dest, out)?,
+            lx.done()
+        };
+        let Some(v) = value else {
+            return leave(self);
+        };
+        if !self.cur().loops[i].is_loop {
+            self.report(
+                v.span,
+                code::BREAK_VALUE,
+                "`break` with a value is only allowed in `loop`",
+            )?;
+            return self.only_check(v);
+        }
+        match self.cur().loops[i].dest {
+            // The loop is the function's result: returning is the same as breaking.
+            Dest::Return => self.values(v, move |lx, values| {
+                lx.push(hir::StmtKind::Return(values), span);
+                lx.done()
+            }),
+            dest => {
+                self.then(leave);
+                self.start(Task::Tail(v, dest))
             }
         }
-        if i + 1 == self.cur().loops.len() {
-            self.push(out, hir::StmtKind::Break, span);
-        } else {
-            let label = self.loop_label(i, true, span);
-            self.push(out, hir::StmtKind::Goto(label), span);
-        }
-        Ok(())
     }
 
-    pub(super) fn continue_(
-        &mut self,
-        label: Option<ast::Name>,
-        span: Span,
-        out: &mut Vec<StmtId>,
-    ) -> LResult<()> {
+    pub(super) fn continue_(&mut self, label: Option<ast::Name>, span: Span) -> LResult<()> {
         let Some(i) = self.find_loop(label, span, "continue")? else {
             return Ok(());
         };
         let label = self.loop_label(i, false, span);
-        self.push(out, hir::StmtKind::Goto(label), span);
+        self.push(hir::StmtKind::Goto(label), span);
         Ok(())
     }
 
