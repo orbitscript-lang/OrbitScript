@@ -230,6 +230,22 @@ fn numbers_written_exactly() {
     }
 }
 
+/// Decoding gives the float nearest to the numeral, as Lua reads it.
+#[test]
+fn decode_reads_floats_exactly() {
+    let src = r#"
+        for _, s in ipairs{"1.5e33", "123456789012345678901234567890", "2.2250738585072014e-308",
+                "5e-324", "0.1", "9007199254740993.0"} do
+            assert(json.decode(s) == tonumber(s), s)
+        end
+        for i = 1, 1000 do
+            local x = math.sqrt(i) * 10.0 ^ (i % 600 - 300)
+            assert(json.decode(json.encode(x)) == x, x)
+        end
+    "#;
+    lua(src).unwrap();
+}
+
 #[test]
 fn decode_can_drop_nulls() {
     let src = r#"
