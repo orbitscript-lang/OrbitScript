@@ -39,6 +39,14 @@ fn the_default_seed_differs_between_isolates() {
     assert_ne!(order(Config::default()), order(Config::default()));
 }
 
+/// What seeds `math.random` where nothing else is random (UEFI).
+#[test]
+fn a_scope_gives_the_seed() {
+    let seed = |config| Runtime::new().new_isolate(config).scope(|s| s.hash_seed());
+    assert_eq!(seed(Config::default().fixed_hash_seed(42)), 42);
+    assert_ne!(seed(Config::default()), seed(Config::default()));
+}
+
 /// Loading and dumping keep equal long strings as one constant, whatever
 /// order the chunk uses them in.
 #[test]

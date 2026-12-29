@@ -1,0 +1,9 @@
+[package]
+name = "uefi-std-entry"
+description = "Lets a UEFI program use both std (with an ordinary main) and the uefi crate"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+uefi = "0.42"

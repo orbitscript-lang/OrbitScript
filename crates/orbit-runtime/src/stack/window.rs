@@ -2573,6 +2573,14 @@ impl<'s> Stack<'s> {
         self.ctx.vm.rt.host.ext().get::<T>().map(f)
     }
 
+    /// The isolate's hash seed, for a library that needs a number scripts
+    /// can't guess. Never give it to scripts: whoever knows it can make
+    /// tables slow.
+    #[doc(hidden)]
+    pub fn hash_seed(&self) -> u64 {
+        self.ctx.vm.hash_seed()
+    }
+
     // ---- the locale (ADR-13) ----------------------------------------------
 
     /// `os.setlocale(name, category, scope)`: switch `category` to locale

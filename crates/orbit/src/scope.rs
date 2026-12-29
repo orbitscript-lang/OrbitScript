@@ -182,6 +182,13 @@ impl<'s> Scope<'s> {
         self.stack().extension(f)
     }
 
+    /// The isolate's hash seed
+    /// ([`Stack::hash_seed`](crate::stack::Stack::hash_seed)).
+    #[doc(hidden)]
+    pub fn hash_seed(&self) -> u64 {
+        self.stack().hash_seed()
+    }
+
     /// The decimal point of the isolate's locale (`.` in the C locale),
     /// which numbers are written and read with (ADR-13).
     pub fn decimal_point(&self) -> crate::OrbitString {

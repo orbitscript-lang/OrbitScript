@@ -1,4 +1,10 @@
 //! Low-level OS virtual memory operations for Unix and Windows.
+//!
+//! UEFI has no virtual memory to manage: its memory map is flat, and an
+//! application can neither reserve addresses without memory behind them nor
+//! give part of an allocation back. There a reservation is an ordinary
+//! allocation, committed from the start, and committing and decommitting do
+//! nothing. Callers keep reservations small there and let them grow.
 
 use std::ptr::NonNull;
 use std::sync::OnceLock;
@@ -25,6 +31,11 @@ pub fn page_size() -> usize {
                 GetSystemInfo(&mut info);
                 info.dwPageSize as usize
             }
+        }
+        // The UEFI specification's page, whatever the processor's.
+        #[cfg(target_os = "uefi")]
+        {
+            4096
         }
     })
 }
@@ -86,6 +97,21 @@ pub fn try_reserve_address_space(bytes: usize) -> Option<NonNull<u8>> {
         let ptr = unsafe { VirtualAlloc(std::ptr::null_mut(), bytes, MEM_RESERVE, PAGE_NOACCESS) };
         NonNull::new(ptr.cast::<u8>())
     }
+
+    #[cfg(target_os = "uefi")]
+    {
+        let layout = reservation_layout(bytes)?;
+        // `bytes` is not 0, checked above, and rounding up kept it so.
+        #[allow(unsafe_code)]
+        let ptr = unsafe { std::alloc::alloc(layout) };
+        NonNull::new(ptr)
+    }
+}
+
+/// How a reservation of `bytes` (whole pages) is allocated on UEFI.
+#[cfg(target_os = "uefi")]
+fn reservation_layout(bytes: usize) -> Option<std::alloc::Layout> {
+    std::alloc::Layout::from_size_align(bytes, page_size()).ok()
 }
 
 /// The process's address-space limit in bytes (`RLIMIT_AS`, set by
@@ -108,7 +134,7 @@ pub fn address_space_limit() -> Option<usize> {
         Some(usize::try_from(lim.rlim_cur).unwrap_or(usize::MAX))
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "uefi"))]
     {
         None
     }
@@ -116,6 +142,7 @@ pub fn address_space_limit() -> Option<usize> {
 
 /// Commits virtual memory from `start_offset` up to `end_offset` bytes from `base`.
 /// Makes the region readable and writable.
+#[cfg(not(target_os = "uefi"))]
 pub fn commit_pages(base: NonNull<u8>, start_offset: usize, end_offset: usize) {
     if start_offset >= end_offset {
         return;
@@ -158,6 +185,7 @@ pub fn commit_pages(base: NonNull<u8>, start_offset: usize, end_offset: usize) {
 
 /// Decommits virtual memory from `start_offset` up to `end_offset` bytes from `base`.
 /// Returns physical backing pages to the operating system and resets permissions to no-access.
+#[cfg(not(target_os = "uefi"))]
 pub fn decommit_pages(base: NonNull<u8>, start_offset: usize, end_offset: usize) {
     if start_offset >= end_offset {
         return;
@@ -202,6 +230,14 @@ pub fn decommit_pages(base: NonNull<u8>, start_offset: usize, end_offset: usize)
         }
     }
 }
+
+/// A reservation is readable and writable from the start on UEFI.
+#[cfg(target_os = "uefi")]
+pub fn commit_pages(_base: NonNull<u8>, _start_offset: usize, _end_offset: usize) {}
+
+/// A part of an allocation can't be given back on UEFI.
+#[cfg(target_os = "uefi")]
+pub fn decommit_pages(_base: NonNull<u8>, _start_offset: usize, _end_offset: usize) {}
 
 /// Moves the first `bytes` (committed) of the reservation at `old` to the
 /// start of the larger reservation at `new`, without copying, leaving that
@@ -258,6 +294,19 @@ pub fn free_address_space(base: NonNull<u8>, bytes: usize) {
         #[allow(unsafe_code)]
         unsafe {
             VirtualFree(base.as_ptr() as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    #[cfg(target_os = "uefi")]
+    {
+        let layout = reservation_layout(align_up(bytes, page_size()))
+            .expect("orbit-virtmem: not a reservation's size");
+        // The allocation `try_reserve_address_space` made with this layout:
+        // a reservation is always released whole here, as `move_pages`
+        // never takes a part of one.
+        #[allow(unsafe_code)]
+        unsafe {
+            std::alloc::dealloc(base.as_ptr(), layout);
         }
     }
 }

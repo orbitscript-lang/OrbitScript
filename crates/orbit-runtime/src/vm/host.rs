@@ -148,10 +148,14 @@ impl Host {
         text.push(b'\n');
         // Keep the order of output already printed.
         let _ = self.out.flush();
+        let err = std::io::stderr();
+        #[cfg(target_os = "uefi")]
+        let err = crate::text::ConsoleWriter::new(err);
         if self.line_endings.translates() {
-            let _ = TextWriter::new(std::io::stderr()).write_all(&text);
+            let _ = TextWriter::new(err).write_all(&text);
         } else {
-            let _ = std::io::stderr().write_all(&text);
+            let mut err = err;
+            let _ = err.write_all(&text);
         }
     }
 
@@ -242,7 +246,10 @@ impl Host {
 /// The process's standard output, buffered, as a text stream if
 /// `line_endings` translates.
 fn process_stdout(line_endings: LineEndings) -> Box<dyn WriteDebug> {
-    let out = std::io::BufWriter::new(std::io::stdout());
+    let out = std::io::stdout();
+    #[cfg(target_os = "uefi")]
+    let out = crate::text::ConsoleWriter::new(out);
+    let out = std::io::BufWriter::new(out);
     if line_endings.translates() {
         Box::new(TextWriter::new(out))
     } else {

@@ -84,13 +84,23 @@ pub struct Params {
     /// How many objects of one kind each arena reserves address space for
     /// at first (fewer when the process's address space is limited). An
     /// arena that runs short doubles its reservation, up to
-    /// [`Params::max_objects`], moving its objects. 2^24 by default.
+    /// [`Params::max_objects`], moving its objects. 2^24 by default, which
+    /// takes no memory until it is used. On UEFI, which has no address space
+    /// apart from its memory, it is two pages of the arena (2048 objects).
     pub reserved_objects: usize,
     /// The most objects of one kind that can be alive at once, at most
     /// 2^32 (the default), what 32-bit handles reach. The heap reports
     /// [`Heap::over_limit`] when an arena is nearly full and can't grow.
     pub max_objects: usize,
 }
+
+/// [`Params::reserved_objects`]' default. Where a reservation is memory
+/// (UEFI), as little as an arena takes.
+const RESERVED_OBJECTS: usize = if cfg!(target_os = "uefi") {
+    0
+} else {
+    orbit_virtmem::DEFAULT_MAX_SLOTS
+};
 
 impl Default for Params {
     fn default() -> Self {
@@ -108,7 +118,7 @@ impl Default for Params {
             minor_max_bytes: usize::MAX,
             card_min_len: 1024,
             card_slots: 128,
-            reserved_objects: orbit_virtmem::DEFAULT_MAX_SLOTS,
+            reserved_objects: RESERVED_OBJECTS,
             max_objects: crate::arena::MAX_OBJECTS,
         }
     }

@@ -22,7 +22,7 @@ use crate::sys::os_path;
 /// build, ADR-14), so scripts see the same strings, with OrbitScript modules
 /// after Lua's: the Lua searcher loads whatever file `package.path` finds,
 /// picking the compiler by the `.orb` name.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "uefi")))]
 const DEFAULT_PATH: &str = if orbit::LUA.is_5_4() {
     "/usr/local/share/lua/5.4/?.lua;/usr/local/share/lua/5.4/?/init.lua;\
 /usr/local/lib/lua/5.4/?.lua;/usr/local/lib/lua/5.4/?/init.lua;./?.lua;./?/init.lua;\
@@ -32,12 +32,19 @@ const DEFAULT_PATH: &str = if orbit::LUA.is_5_4() {
 /usr/local/lib/lua/5.5/?.lua;/usr/local/lib/lua/5.5/?/init.lua;./?.lua;./?/init.lua;\
 /usr/local/share/orbit/?.orb;/usr/local/share/orbit/?/init.orb;./?.orb;./?/init.orb"
 };
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "uefi")))]
 const DEFAULT_CPATH: &str = if orbit::LUA.is_5_4() {
     "/usr/local/lib/lua/5.4/?.so;/usr/local/lib/lua/5.4/loadall.so;./?.so"
 } else {
     "/usr/local/lib/lua/5.5/?.so;/usr/local/lib/lua/5.5/loadall.so;./?.so"
 };
+
+/// UEFI has no directories by convention and no C modules: modules are looked
+/// for from the root of the volume the program was started from.
+#[cfg(target_os = "uefi")]
+const DEFAULT_PATH: &str = "\\?.lua;\\?\\init.lua;\\?.orb;\\?\\init.orb";
+#[cfg(target_os = "uefi")]
+const DEFAULT_CPATH: &str = "";
 
 /// On Windows the reference build's defaults are relative to the program's
 /// directory, which [`EXEC_DIR`] stands for, with OrbitScript's modules in
@@ -90,7 +97,11 @@ pub fn versioned_env(name: &str) -> String {
 }
 
 /// The directory separator, which `require` puts in place of dots.
-pub const DIRSEP: &str = if cfg!(windows) { "\\" } else { "/" };
+pub const DIRSEP: &str = if cfg!(any(windows, target_os = "uefi")) {
+    "\\"
+} else {
+    "/"
+};
 
 /// A search path from the environment (`LUA_PATH_5_5` or `_5_4`, then `LUA_PATH`),
 /// with `;;` replaced by the default, or the default.

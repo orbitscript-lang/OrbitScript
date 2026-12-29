@@ -78,7 +78,7 @@ let answer: i64 = iso
 assert_eq!(answer, 42);
 ```
 
-`cargo doc -p orbit --open` documents the API. C and C++ programs can embed `liborbit` through Lua 5.5's C API instead.
+`cargo doc -p orbit --open` documents the API. C and C++ programs can embed `liborbit` through Lua 5.5's C API instead. UEFI programs in Rust can embed it too: see [`docs/uefi.md`](docs/uefi.md).
 
 ## Building from source
 

@@ -933,3 +933,34 @@ fn a_part_written_after_tracing_is_retraced_at_the_end_of_marking() {
     }
     assert!(h.is_live(late), "stored after its owner was traced");
 }
+
+/// An arena of only a few pages still grows in time: with nothing ever
+/// freed, every slot of a page is taken before the next page opens. One
+/// that can't grow reports it while a page is left to go on with.
+#[test]
+fn small_arenas_grow_and_report_running_short_in_time() {
+    const PAGE: usize = 16;
+    for max in [2 * PAGE, 4 * PAGE, 1024] {
+        let mut h = TestHeap::with_params(orbit_gc::Params {
+            reserved_objects: 0,
+            max_objects: max,
+            ..Default::default()
+        });
+        h.stop();
+        let mut roots = Stack(Vec::new());
+        while !h.over_limit() {
+            let id = roots.0.len() as u64;
+            roots.0.push(Ref::Obj(obj(&mut h, id)));
+        }
+        let kept_back = (max / 16).max(PAGE);
+        assert_eq!(roots.0.len(), max - kept_back + 1, "at most {max}");
+        // What is kept back can all be used.
+        for id in roots.0.len()..max {
+            roots.0.push(Ref::Obj(obj(&mut h, id as u64)));
+        }
+        assert!(h.slots_exhausted());
+        for (id, r) in roots.0.iter().enumerate() {
+            assert_eq!(h.get(r.obj()).id, id as u64);
+        }
+    }
+}
