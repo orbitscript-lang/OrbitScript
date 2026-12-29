@@ -6,7 +6,8 @@ use orbit_lua_version::LUA;
 
 use crate::consts::ConstVal;
 use crate::expr::Want;
-use crate::func::{FuncState, Result, Slot};
+use crate::func::{FuncState, Label, Name, Origin, Result, ScopeMark, Slot};
+use crate::walk::{Step, Task};
 
 /// An assignment target with its object and key already evaluated.
 enum Target {
@@ -18,46 +19,76 @@ enum Target {
     Field {
         obj: u8,
         key: u16,
-        origin: Option<orbit_bytecode::Origin>,
+        origin: Option<Origin>,
     },
     Index {
         obj: u8,
         key: u8,
-        origin: Option<orbit_bytecode::Origin>,
+        origin: Option<Origin>,
     },
     IndexInt {
         obj: u8,
         key: u16,
-        origin: Option<orbit_bytecode::Origin>,
+        origin: Option<Origin>,
     },
 }
 
-impl FuncState<'_> {
+/// An assignment of several values being compiled.
+struct Assign<'a> {
+    places: &'a [Place],
+    values: &'a [ExprId],
+    /// The places' targets, as far as they are evaluated.
+    targets: Vec<Target>,
+    /// The values' registers, as far as they are evaluated (`None`: in its target already).
+    srcs: Vec<Option<u8>>,
+}
+
+/// What a statement does with the targets it assigns to.
+type WithTargets<'a> = Box<dyn FnOnce(&mut FuncState<'a>, Vec<Target>) -> Result<Step> + 'a>;
+
+impl<'a> FuncState<'a> {
     /// Compiles a block in its own scope.
-    pub(crate) fn block(&mut self, b: BlockId) -> Result<()> {
+    fn block(
+        &mut self,
+        b: BlockId,
+        then: impl FnOnce(&mut Self) -> Result<Step> + 'a,
+    ) -> Result<Step> {
         let mark = self.open_scope();
-        self.block_stmts(b)?;
-        self.close_scope(mark);
-        Ok(())
+        self.then(move |c| {
+            c.close_scope(mark);
+            then(c)
+        });
+        self.start(Task::Stmts(b, 0))
     }
 
-    /// Compiles a block's statements in the current scope.
-    pub(crate) fn block_stmts(&mut self, b: BlockId) -> Result<()> {
-        for &s in &self.f.block(b).stmts {
-            self.stmt(s)?;
+    /// Compiles the statements of `b` from `i` on in the current scope.
+    pub(crate) fn stmts(&mut self, b: BlockId, i: usize) -> Result<Step> {
+        if i > 0 {
             debug_assert!(self.free >= self.active);
             self.free = self.active;
         }
-        Ok(())
+        match self.f.block(b).stmts.get(i) {
+            Some(&s) => {
+                self.tasks.push(Task::Stmts(b, i + 1));
+                self.stmt(s)
+            }
+            None => self.done(),
+        }
     }
 
-    fn stmt(&mut self, s: StmtId) -> Result<()> {
+    fn stmt(&mut self, s: StmtId) -> Result<Step> {
         let stmt = self.f.stmt(s);
         self.at(stmt.span);
         match &stmt.kind {
             StmtKind::Let { locals, values } => self.let_(locals, values, stmt.at),
-            &StmtKind::LocalFunction { local, func } => self.local_function(local, func),
-            StmtKind::Assign { targets, values } => self.assign(targets, values, stmt.at),
+            &StmtKind::LocalFunction { local, func } => {
+                self.local_function(local, func)?;
+                self.done()
+            }
+            StmtKind::Assign { targets, values } => match (&targets[..], &values.items[..]) {
+                (&[target], &[value]) => self.assign_one(target, value, stmt.at),
+                _ => self.assign(targets, values, stmt.at),
+            },
             StmtKind::Define { targets, values } => self.define(targets, values),
             &StmtKind::Eval(e) => {
                 if matches!(
@@ -67,64 +98,16 @@ impl FuncState<'_> {
                     let func = self.alloc()?;
                     self.call(e, func, 0, false)
                 } else {
-                    self.expr_temp(e).map(drop)
+                    self.expr_temp(e, |c, _| c.done())
                 }
             }
-            &StmtKind::Block(b) => self.block(b),
+            &StmtKind::Block(b) => self.block(b, |c| c.done()),
             StmtKind::If { arms, else_ } => {
                 let end = self.label();
-                for (i, &(cond, body)) in arms.iter().enumerate() {
-                    let next = self.label();
-                    self.cond(cond, false, next)?;
-                    self.block(body)?;
-                    if i + 1 < arms.len() || else_.is_some() {
-                        self.jump(Op::Jump { off: 0 }, end);
-                    }
-                    self.place(next);
-                }
-                if let Some(b) = *else_ {
-                    self.block(b)?;
-                }
-                self.place(end);
-                Ok(())
+                self.if_arms(arms, *else_, end)
             }
-            &StmtKind::While { cond, body } => {
-                // The loop is a scope of its own, for its exit to drop the body's cells.
-                let outer = self.open_scope();
-                let top = self.here();
-                let exit = self.label();
-                self.cond(cond, false, exit)?;
-                self.loops.push((exit, self.tbc.len()));
-                self.block(body)?;
-                self.loops.pop();
-                self.jump(Op::Jump { off: 0 }, top);
-                self.place(exit);
-                self.close_scope(outer);
-                Ok(())
-            }
-            &StmtKind::Repeat { body, until } => {
-                let outer = self.open_scope();
-                let top = self.here();
-                let exit = self.label();
-                self.loops.push((exit, self.tbc.len()));
-                let mark = self.open_scope();
-                self.block_stmts(body)?;
-                if self.tbc.len() > mark.tbc() {
-                    // Going round again leaves the body's scope too, so close first.
-                    let done = self.label();
-                    self.cond(until, true, done)?;
-                    self.emit_close(mark.tbc());
-                    self.jump(Op::Jump { off: 0 }, top);
-                    self.place(done);
-                } else {
-                    self.cond(until, false, top)?;
-                }
-                self.close_scope(mark);
-                self.loops.pop();
-                self.place(exit);
-                self.close_scope(outer);
-                Ok(())
-            }
+            &StmtKind::While { cond, body } => self.while_(cond, body),
+            &StmtKind::Repeat { body, until } => self.repeat(body, until),
             StmtKind::NumericFor { .. } => self.numeric_for(s),
             StmtKind::GenericFor {
                 vars,
@@ -136,11 +119,11 @@ impl FuncState<'_> {
                 self.goto_close(l);
                 let label = self.goto_label(l);
                 self.jump(Op::Jump { off: 0 }, label);
-                Ok(())
+                self.done()
             }
             &StmtKind::Label(l) => {
                 self.place_goto_label(l);
-                Ok(())
+                self.done()
             }
             StmtKind::Break => {
                 let Some(&(exit, depth)) = self.loops.last() else {
@@ -148,16 +131,106 @@ impl FuncState<'_> {
                 };
                 self.emit_close(depth);
                 self.jump(Op::Jump { off: 0 }, exit);
-                Ok(())
+                self.done()
             }
             StmtKind::Return(values) => self.return_(values),
         }
     }
 
+    /// The arms of an `if` that ends at `end`, and its `else` block.
+    fn if_arms(
+        &mut self,
+        arms: &'a [(ExprId, BlockId)],
+        else_: Option<BlockId>,
+        end: Label,
+    ) -> Result<Step> {
+        let Some((&(cond, body), rest)) = arms.split_first() else {
+            self.tasks.push(Task::Place(end));
+            return match else_ {
+                Some(b) => self.block(b, |c| c.done()),
+                None => self.done(),
+            };
+        };
+        let next = self.label();
+        self.then(move |c| {
+            c.block(body, move |c| {
+                if !rest.is_empty() || else_.is_some() {
+                    c.jump(Op::Jump { off: 0 }, end);
+                }
+                c.place(next);
+                c.if_arms(rest, else_, end)
+            })
+        });
+        self.cond(cond, false, next)
+    }
+
+    fn while_(&mut self, cond: ExprId, body: BlockId) -> Result<Step> {
+        // The loop is a scope of its own, for its exit to drop the body's cells.
+        let outer = self.open_scope();
+        let top = self.here();
+        let exit = self.label();
+        self.then(move |c| {
+            c.loops.push((exit, c.tbc.len()));
+            c.block(body, move |c| {
+                c.loops.pop();
+                c.jump(Op::Jump { off: 0 }, top);
+                c.place(exit);
+                c.close_scope(outer);
+                c.done()
+            })
+        });
+        self.cond(cond, false, exit)
+    }
+
+    fn repeat(&mut self, body: BlockId, until: ExprId) -> Result<Step> {
+        let outer = self.open_scope();
+        let top = self.here();
+        let exit = self.label();
+        self.loops.push((exit, self.tbc.len()));
+        let mark = self.open_scope();
+        self.then(move |c| {
+            // Going round again leaves the body's scope too, so if it has anything to close,
+            // close that first.
+            let closing = c.tbc.len() > mark.tbc();
+            let done = c.label();
+            c.then(move |c| {
+                if closing {
+                    c.emit_close(mark.tbc());
+                    c.jump(Op::Jump { off: 0 }, top);
+                }
+                c.place(done);
+                c.close_scope(mark);
+                c.loops.pop();
+                c.place(exit);
+                c.close_scope(outer);
+                c.done()
+            });
+            if closing {
+                c.cond(until, true, done)
+            } else {
+                c.cond(until, false, top)
+            }
+        });
+        self.start(Task::Stmts(body, 0))
+    }
+
     /// `at` is the offset of the statement's last token, where the `<close>` checks belong.
-    fn let_(&mut self, locals: &[LocalId], values: &ExprList, at: u32) -> Result<()> {
+    fn let_(&mut self, locals: &'a [LocalId], values: &'a ExprList, at: u32) -> Result<Step> {
         let first = self.free;
-        self.expr_list(values, Want::Exact(locals.len()))?;
+        self.expr_list(values, Want::Exact(locals.len()), move |c, _| {
+            c.declare_all(locals, values, first, at)?;
+            c.done()
+        })
+    }
+
+    /// Declares `locals`, whose values are in the registers from `first` on.
+    fn declare_all(
+        &mut self,
+        locals: &[LocalId],
+        values: &ExprList,
+        first: usize,
+        at: u32,
+    ) -> Result<()> {
         // The new locals come into scope only after the whole statement.
         self.active = self.free;
         for (i, &l) in locals.iter().enumerate() {
@@ -224,38 +297,44 @@ impl FuncState<'_> {
         ) || self.const_of(e).is_some()
     }
 
-    /// `at` is the offset of the statement's last token: the stores belong to its line.
-    fn assign(&mut self, targets: &[Place], values: &ExprList, at: u32) -> Result<()> {
-        if let ([target], [value]) = (targets, values.items.as_slice()) {
-            // One target: evaluate straight into a local's register where possible.
-            if let Place::Local(l) = *target {
-                if let Slot::Reg(r) = self.slots[l.index()] {
-                    self.expr_to(*value, r)?;
-                    return Ok(());
-                }
-            }
-            // A captured local's new value goes through its home register too, so the
-            // register stops holding the old one (which would keep it alive) and
-            // `debug.getlocal` on stripped code reads the current value.
-            if let Place::Local(l) = *target {
-                if let Slot::Cell(cell) = self.slots[l.index()] {
-                    if let Some(r) = self.cell_home(l) {
-                        self.expr_to(*value, r)?;
-                        self.at_offset(at);
-                        self.emit(Op::CellSet { cell, src: r });
-                        return Ok(());
+    // For the assignments, `at` is the offset of the statement's last token: the stores belong
+    // to its line.
+
+    /// `place = value`.
+    fn assign_one(&mut self, place: Place, value: ExprId, at: u32) -> Result<Step> {
+        if let Place::Local(l) = place {
+            match self.slots[l.index()] {
+                // Evaluate straight into a local's register where possible.
+                Slot::Reg(r) => return self.expr_to(value, r, |c, _| c.done()),
+                // A captured local's new value goes through its home register too, so the
+                // register stops holding the old one (which would keep it alive) and
+                // `debug.getlocal` on stripped code reads the current value.
+                Slot::Cell(cell) => {
+                    if let Some(src) = self.cell_home(l) {
+                        return self.expr_to(value, src, move |c, _| {
+                            c.at_offset(at);
+                            c.emit(Op::CellSet { cell, src });
+                            c.done()
+                        });
                     }
                 }
+                _ => {}
             }
-            let t = self.target(target, &[])?;
-            let (src, _) = self.expr_any(*value)?;
-            self.at_offset(at);
-            return self.store(t, src);
         }
-        // Several targets: objects and keys first (left to right), then the values, then the
-        // stores right to left. A key or object held in a local that this statement assigns
-        // is copied first, so it is read before the assignment.
-        let assigned: Vec<u8> = targets
+        self.target(place, move |c, target| {
+            c.expr_any(value, move |c, (src, _)| {
+                c.at_offset(at);
+                c.store(target, src)?;
+                c.done()
+            })
+        })
+    }
+
+    /// `places = values`, several of either: objects and keys first (left to right), then the
+    /// values, then the stores right to left. A key or object held in a local that this
+    /// statement assigns is copied first, so it is read before the assignment.
+    fn assign(&mut self, places: &'a [Place], values: &'a ExprList, at: u32) -> Result<Step> {
+        self.assigned = places
             .iter()
             .filter_map(|t| match *t {
                 Place::Local(l) => match self.slots[l.index()] {
@@ -265,105 +344,144 @@ impl FuncState<'_> {
                 _ => None,
             })
             .collect();
-        let mut evaluated = Vec::with_capacity(targets.len());
-        for t in targets {
-            evaluated.push(self.target(t, &assigned)?);
-        }
-        let items = values.items.as_slice();
-        if items.len() != targets.len() {
-            // Values to adjust (missing ones, a call's extra results, discarded extras): the
-            // values go to consecutive temporaries.
-            let first = self.free;
-            self.expr_list(values, Want::Exact(targets.len()))?;
-            self.at_offset(at);
-            for (i, t) in evaluated.into_iter().enumerate().rev() {
-                self.store(t, (first + i) as u8)?;
-            }
-            return Ok(());
-        }
-        // One value per target, each truncated to one value. A value goes:
-        // - straight into its target's register when the target is an uncaptured local that
-        //   no later value reads and that the statement assigns only once (the write cannot
-        //   change any value still to be computed, and earlier values sit in temporaries or
-        //   in registers the statement does not assign);
-        // - nowhere, when it is an uncaptured local the statement does not assign: the store
-        //   reads that local's register, which nothing in the statement changes;
-        // - otherwise into a new temporary, stored once every value is computed.
-        let mut srcs: Vec<Option<u8>> = Vec::with_capacity(items.len());
-        for (i, (&value, t)) in items.iter().zip(&evaluated).enumerate() {
-            if let (Target::Reg(r), Place::Local(l)) = (t, &targets[i]) {
-                if assigned.iter().filter(|&&a| a == *r).count() == 1
-                    && !items[i + 1..]
-                        .iter()
-                        .any(|&later| self.reads_local(later, *l))
-                {
-                    self.expr_to(value, *r)?;
-                    srcs.push(None);
-                    continue;
+        self.targets(
+            places,
+            Vec::with_capacity(places.len()),
+            Box::new(move |c: &mut Self, targets| {
+                if values.len() == places.len() {
+                    return c.assign_values(
+                        Assign {
+                            places,
+                            values: &values.items,
+                            targets,
+                            srcs: Vec::with_capacity(places.len()),
+                        },
+                        at,
+                    );
                 }
-            }
-            // A captured local assigned once: its value goes straight into its home register
-            // (values read the local through its cell, which changes only at the store).
-            if let (Target::Cell(_, Some(h)), Place::Local(l)) = (t, &targets[i]) {
-                if targets
-                    .iter()
-                    .filter(|&t| matches!(t, Place::Local(x) if x == l))
-                    .count()
-                    == 1
-                {
-                    self.expr_to(value, *h)?;
-                    srcs.push(Some(*h));
-                    continue;
-                }
-            }
-            if let ExprKind::Local(src) = self.f.expr(value).kind {
-                if let Slot::Reg(r) = self.slots[src.index()] {
-                    if !assigned.contains(&r) {
-                        srcs.push(Some(r));
-                        continue;
+                // Values to adjust (missing ones, a call's extra results, discarded extras): the
+                // values go to consecutive temporaries.
+                let first = c.free;
+                c.expr_list(values, Want::Exact(places.len()), move |c, _| {
+                    c.at_offset(at);
+                    for (i, t) in targets.into_iter().enumerate().rev() {
+                        c.store(t, (first + i) as u8)?;
                     }
-                }
+                    c.end_assign()
+                })
+            }),
+        )
+    }
+
+    /// Evaluates the targets of `places` after the ones in `targets`.
+    fn targets(
+        &mut self,
+        places: &'a [Place],
+        mut targets: Vec<Target>,
+        then: WithTargets<'a>,
+    ) -> Result<Step> {
+        while let Some(&place) = places.get(targets.len()) {
+            if let Place::Index { .. } = place {
+                self.then(move |c| {
+                    c.target(place, move |c, target| {
+                        targets.push(target);
+                        c.targets(places, targets, then)
+                    })
+                });
+                return self.done();
             }
-            let r = self.alloc()?;
-            self.expr_to(value, r)?;
-            srcs.push(Some(r));
+            targets.push(self.variable_target(place)?);
+        }
+        then(self, targets)
+    }
+
+    /// One value per target, each truncated to one value. A value goes:
+    /// - straight into its target's register when the target is an uncaptured local that
+    ///   no later value reads and that the statement assigns only once (the write cannot
+    ///   change any value still to be computed, and earlier values sit in temporaries or
+    ///   in registers the statement does not assign);
+    /// - nowhere, when it is an uncaptured local the statement does not assign: the store
+    ///   reads that local's register, which nothing in the statement changes;
+    /// - otherwise into a new temporary, stored once every value is computed.
+    fn assign_values(&mut self, mut a: Assign<'a>, at: u32) -> Result<Step> {
+        while let Some(&value) = a.values.get(a.srcs.len()) {
+            let i = a.srcs.len();
+            let once = |place: Place| a.places.iter().filter(|&&p| p == place).count() == 1;
+            let (dst, src) = match (&a.targets[i], a.places[i]) {
+                (&Target::Reg(r), place @ Place::Local(l))
+                    if once(place)
+                        && !a.values[i + 1..].iter().any(|&v| self.reads_local(v, l)) =>
+                {
+                    (r, None)
+                }
+                // A captured local assigned once: its value goes straight into its home register
+                // (values read the local through its cell, which changes only at the store).
+                (&Target::Cell(_, Some(home)), place @ Place::Local(_)) if once(place) => {
+                    (home, Some(home))
+                }
+                _ => {
+                    if let ExprKind::Local(src) = self.f.expr(value).kind {
+                        if let Slot::Reg(r) = self.slots[src.index()] {
+                            if !self.assigned.contains(&r) {
+                                a.srcs.push(Some(r));
+                                continue;
+                            }
+                        }
+                    }
+                    let r = self.alloc()?;
+                    (r, Some(r))
+                }
+            };
+            a.srcs.push(src);
+            self.then(move |c| c.assign_values(a, at));
+            return self.expr_to(value, dst, |c, _| c.done());
         }
         self.at_offset(at);
-        for (t, src) in evaluated.into_iter().zip(srcs).rev() {
+        for (t, src) in a.targets.into_iter().zip(a.srcs).rev() {
             if let Some(src) = src {
                 self.store(t, src)?;
             }
         }
-        Ok(())
+        self.end_assign()
+    }
+
+    fn end_assign(&mut self) -> Result<Step> {
+        self.assigned.clear();
+        self.done()
     }
 
     /// Whether `e` reads local `l` anywhere.
     fn reads_local(&self, e: ExprId, l: LocalId) -> bool {
-        let kind = &self.f.expr(e).kind;
-        if let ExprKind::Local(x) = *kind {
-            return x == l;
+        let mut parts = vec![e];
+        while let Some(e) = parts.pop() {
+            let kind = &self.f.expr(e).kind;
+            if *kind == ExprKind::Local(l) {
+                return true;
+            }
+            kind.for_each_child(|c| parts.push(c));
         }
-        let mut found = false;
-        kind.for_each_child(|c| found = found || self.reads_local(c, l));
-        found
+        false
     }
 
     /// `global x, y = ...`: like a multiple assignment, but each store (right to left) first
     /// reads its target and fails unless it is nil.
-    fn define(&mut self, targets: &[Place], values: &ExprList) -> Result<()> {
-        let mut evaluated = Vec::with_capacity(targets.len());
-        for t in targets {
-            evaluated.push(self.target(t, &[])?);
-        }
-        let first = self.free;
-        self.expr_list(values, Want::Exact(targets.len()))?;
-        let check = self.alloc()?;
-        for (i, t) in evaluated.into_iter().enumerate().rev() {
-            let name = self.load_target(&t, check)?;
-            self.emit(Op::CheckUndefined { src: check, name });
-            self.store(t, (first + i) as u8)?;
-        }
-        Ok(())
+    fn define(&mut self, places: &'a [Place], values: &'a ExprList) -> Result<Step> {
+        self.targets(
+            places,
+            Vec::with_capacity(places.len()),
+            Box::new(move |c: &mut Self, targets| {
+                let first = c.free;
+                c.expr_list(values, Want::Exact(places.len()), move |c, _| {
+                    let check = c.alloc()?;
+                    for (i, t) in targets.into_iter().enumerate().rev() {
+                        let name = c.load_target(&t, check)?;
+                        c.emit(Op::CheckUndefined { src: check, name });
+                        c.store(t, (first + i) as u8)?;
+                    }
+                    c.done()
+                })
+            }),
+        )
     }
 
     /// Reads a global or table target into `dst` and returns its name's constant.
@@ -379,23 +497,57 @@ impl FuncState<'_> {
             }
             // `CheckUndefined` names the global with a `Const`.
             Target::Index { .. } => return Err(self.error("too many constants")),
-            Target::Field {
-                obj,
-                key,
-                ref origin,
-            } => {
+            Target::Field { obj, key, origin } => {
                 let ic = self.cache();
                 let pc = self.emit(Op::GetField { dst, obj, key, ic });
-                self.origin(pc, 0, origin.clone());
+                self.origin(pc, 0, origin);
                 key
             }
             _ => return Err(self.error("internal error: definition of a non-global")),
         })
     }
 
-    /// Evaluates a target's object and key. `protect` lists registers the statement assigns.
-    fn target(&mut self, place: &Place, protect: &[u8]) -> Result<Target> {
-        Ok(match *place {
+    /// Evaluates a target's object and key. Those in a register that the statement assigns
+    /// (`assigned`) are copied.
+    fn target(
+        &mut self,
+        place: Place,
+        then: impl FnOnce(&mut Self, Target) -> Result<Step> + 'a,
+    ) -> Result<Step> {
+        let Place::Index { obj, key } = place else {
+            let target = self.variable_target(place)?;
+            return then(self, target);
+        };
+        self.expr_any(obj, move |c, (obj, origin)| {
+            let obj = c.copy_if_assigned(obj)?;
+            let key_const = c.const_of(key);
+            if let Some(ConstVal::Str(s)) = key_const {
+                if let Some(key) = c.str_key(s)? {
+                    return then(c, Target::Field { obj, key, origin });
+                }
+            }
+            if let Some(key) = key_const.and_then(ConstVal::u16_key) {
+                return then(c, Target::IndexInt { obj, key, origin });
+            }
+            c.expr_any(key, move |c, (key, _)| {
+                let key = c.copy_if_assigned(key)?;
+                then(c, Target::Index { obj, key, origin })
+            })
+        })
+    }
+
+    fn copy_if_assigned(&mut self, r: u8) -> Result<u8> {
+        if !self.assigned.contains(&r) {
+            return Ok(r);
+        }
+        let dst = self.alloc()?;
+        self.emit(Op::Move { dst, src: r });
+        Ok(dst)
+    }
+
+    /// The target for a place that isn't an index.
+    fn variable_target(&mut self, place: Place) -> Result<Target> {
+        Ok(match place {
             Place::Local(l) => match self.slots[l.index()] {
                 Slot::Reg(r) => Target::Reg(r),
                 Slot::Cell(c) => Target::Cell(c, self.cell_home(l)),
@@ -419,49 +571,13 @@ impl FuncState<'_> {
                     Target::Index {
                         obj,
                         key,
-                        origin: Some(orbit_bytecode::Origin::Upvalue(b"_ENV".as_slice().into())),
+                        origin: Some(Origin::Upvalue(Name::Text("_ENV"))),
                     }
                 }
             }
             Place::Env => Target::Capture(0),
             Place::Outer { .. } => return Err(self.error("internal error: HIR not analysed")),
-            Place::Index { obj, key } => {
-                let (mut o, origin) = self.expr_any(obj)?;
-                if protect.contains(&o) {
-                    let t = self.alloc()?;
-                    self.emit(Op::Move { dst: t, src: o });
-                    o = t;
-                }
-                let short_key = match self.const_of(key) {
-                    Some(ConstVal::Str(s)) => self.str_key(s)?,
-                    _ => None,
-                };
-                if let Some(key) = short_key {
-                    Target::Field {
-                        obj: o,
-                        key,
-                        origin,
-                    }
-                } else if let Some(key) = self.const_of(key).and_then(ConstVal::u16_key) {
-                    Target::IndexInt {
-                        obj: o,
-                        key,
-                        origin,
-                    }
-                } else {
-                    let (mut k, _) = self.expr_any(key)?;
-                    if protect.contains(&k) {
-                        let t = self.alloc()?;
-                        self.emit(Op::Move { dst: t, src: k });
-                        k = t;
-                    }
-                    Target::Index {
-                        obj: o,
-                        key: k,
-                        origin,
-                    }
-                }
-            }
+            Place::Index { .. } => unreachable!("not a variable"),
         })
     }
 
@@ -508,7 +624,7 @@ impl FuncState<'_> {
         Ok(())
     }
 
-    fn numeric_for(&mut self, s: StmtId) -> Result<()> {
+    fn numeric_for(&mut self, s: StmtId) -> Result<Step> {
         let stmt = self.f.stmt(s);
         let &StmtKind::NumericFor {
             var,
@@ -528,18 +644,36 @@ impl FuncState<'_> {
         let for_line = self.line;
         let mark = self.open_scope();
         let base = self.alloc()?;
-        self.expr_to(start, base)?;
-        let r = self.alloc()?;
-        self.expr_to(limit, r)?;
-        let r = self.alloc()?;
-        match step {
-            Some(step) => {
-                self.expr_to(step, r)?;
-            }
-            None => {
-                self.emit(Op::LoadInt { dst: r, value: 1 });
-            }
-        }
+        // With the start, limit and step evaluated: the loop.
+        let rest =
+            move |c: &mut Self| c.numeric_loop(base, var, body, exclusive, do_at, for_line, mark);
+        self.expr_to(start, base, move |c, _| {
+            let r = c.alloc()?;
+            c.expr_to(limit, r, move |c, _| {
+                let r = c.alloc()?;
+                match step {
+                    Some(step) => c.expr_to(step, r, move |c, _| rest(c)),
+                    None => {
+                        c.emit(Op::LoadInt { dst: r, value: 1 });
+                        rest(c)
+                    }
+                }
+            })
+        })
+    }
+
+    /// A numeric `for` whose start, limit and step are in the registers from `base` on.
+    #[allow(clippy::too_many_arguments)]
+    fn numeric_loop(
+        &mut self,
+        base: u8,
+        var: LocalId,
+        body: BlockId,
+        exclusive: bool,
+        do_at: u32,
+        for_line: u32,
+        mark: ScopeMark,
+    ) -> Result<Step> {
         let control = self.alloc()?;
         self.active = self.free;
         let exit = self.label();
@@ -561,29 +695,47 @@ impl FuncState<'_> {
         self.loops.push((exit, self.tbc.len()));
         let body_mark = self.open_scope();
         self.declare(var, control)?;
-        self.block_stmts(body)?;
-        self.close_scope(body_mark);
-        self.loops.pop();
-        self.at_line(for_line);
-        self.jump(Op::ForLoop { base, back: 0 }, top);
-        self.place(exit);
-        self.close_scope(mark);
-        Ok(())
+        self.then(move |c| {
+            c.close_scope(body_mark);
+            c.loops.pop();
+            c.at_line(for_line);
+            c.jump(Op::ForLoop { base, back: 0 }, top);
+            c.place(exit);
+            c.close_scope(mark);
+            c.done()
+        });
+        self.start(Task::Stmts(body, 0))
     }
 
     fn generic_for(
         &mut self,
-        vars: &[LocalId],
-        iter: &ExprList,
+        vars: &'a [LocalId],
+        iter: &'a ExprList,
         hidden: [LocalId; 4],
         body: BlockId,
         call_at: u32,
-    ) -> Result<()> {
+    ) -> Result<Step> {
         let for_line = self.line;
         let mark = self.open_scope();
         let base = self.free as u8;
         // Iterator, state, control and closing value (R[base+3]).
-        self.expr_list(iter, Want::Exact(4))?;
+        self.expr_list(iter, Want::Exact(4), move |c, _| {
+            c.generic_loop(base, vars, hidden, body, call_at, for_line, mark)
+        })
+    }
+
+    /// A generic `for` whose iterator values are in the registers from `base` on.
+    #[allow(clippy::too_many_arguments)]
+    fn generic_loop(
+        &mut self,
+        base: u8,
+        vars: &[LocalId],
+        hidden: [LocalId; 4],
+        body: BlockId,
+        call_at: u32,
+        for_line: u32,
+        mark: ScopeMark,
+    ) -> Result<Step> {
         for (i, &h) in hidden.iter().enumerate() {
             self.slots[h.index()] = Slot::Reg(base + i as u8);
             self.push_scope(h, Slot::Reg(base + i as u8));
@@ -619,22 +771,24 @@ impl FuncState<'_> {
         for (i, &v) in vars.iter().enumerate() {
             self.declare(v, base + 4 + i as u8)?;
         }
-        self.block_stmts(body)?;
-        self.close_scope(body_mark);
-        self.loops.pop();
-        self.place(call);
-        // The iterator call belongs to the line of the first iterator expression, the loop
-        // back to the `for` line.
-        self.at_offset(call_at);
-        self.emit(Op::GenericCall { base, nvars });
-        self.at_line(for_line);
-        self.jump(Op::GenericLoop { base, back: 0 }, top);
-        self.place(exit);
-        self.close_scope(mark);
-        Ok(())
+        self.then(move |c| {
+            c.close_scope(body_mark);
+            c.loops.pop();
+            c.place(call);
+            // The iterator call belongs to the line of the first iterator expression, the loop
+            // back to the `for` line.
+            c.at_offset(call_at);
+            c.emit(Op::GenericCall { base, nvars });
+            c.at_line(for_line);
+            c.jump(Op::GenericLoop { base, back: 0 }, top);
+            c.place(exit);
+            c.close_scope(mark);
+            c.done()
+        });
+        self.start(Task::Stmts(body, 0))
     }
 
-    fn return_(&mut self, values: &ExprList) -> Result<()> {
+    fn return_(&mut self, values: &'a ExprList) -> Result<Step> {
         // With to-be-closed locals open, the values are computed, then the locals closed,
         // then the function returns, so a call here is not a tail call.
         let closing = !self.tbc.is_empty();
@@ -642,6 +796,7 @@ impl FuncState<'_> {
             [] => {
                 self.emit_close(0);
                 self.emit(Op::Return0);
+                self.done()
             }
             &[e] if matches!(
                 self.f.expr(e).kind,
@@ -649,32 +804,37 @@ impl FuncState<'_> {
             ) =>
             {
                 let func = self.alloc()?;
-                self.call(e, func, MULTI, !closing)?;
-                // A native callee runs as an ordinary call; this passes its results on.
-                self.emit_close(0);
-                self.emit(Op::Return {
-                    first: func,
-                    count: MULTI,
+                self.then(move |c| {
+                    // A native callee runs as an ordinary call; this passes its results on.
+                    c.emit_close(0);
+                    c.emit(Op::Return {
+                        first: func,
+                        count: MULTI,
+                    });
+                    c.done()
                 });
+                self.call(e, func, MULTI, !closing)
             }
-            &[e] if !self.f.expr(e).kind.is_multi() => {
-                let (src, _) = self.expr_any(e)?;
-                self.emit_close(0);
-                self.emit(Op::Return1 { src });
-            }
+            &[e] if !self.f.expr(e).kind.is_multi() => self.expr_any(e, |c, (src, _)| {
+                c.emit_close(0);
+                c.emit(Op::Return1 { src });
+                c.done()
+            }),
             _ => {
                 let first = self.free as u8;
-                let count = match self.expr_list(values, Want::All)? {
-                    None => MULTI,
-                    Some(n) => u8::try_from(n)
-                        .ok()
-                        .filter(|&n| n != MULTI)
-                        .ok_or_else(|| self.error("too many returns (limit is 255)"))?,
-                };
-                self.emit_close(0);
-                self.emit(Op::Return { first, count });
+                self.expr_list(values, Want::All, move |c, n| {
+                    let count = match n {
+                        None => MULTI,
+                        Some(n) => u8::try_from(n)
+                            .ok()
+                            .filter(|&n| n != MULTI)
+                            .ok_or_else(|| c.error("too many returns (limit is 255)"))?,
+                    };
+                    c.emit_close(0);
+                    c.emit(Op::Return { first, count });
+                    c.done()
+                })
             }
         }
-        Ok(())
     }
 }
