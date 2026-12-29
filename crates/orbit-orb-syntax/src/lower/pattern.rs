@@ -1,7 +1,7 @@
 //! Patterns: the test an arm makes, and the bindings it introduces.
 
 use orbit_hir as hir;
-use orbit_hir::{ExprId, LocalId, LocalKind, Span, StmtId, StrId};
+use orbit_hir::{ExprId, LocalId, LocalKind, Span, StrId};
 
 use super::mode::{Mode, Reporter, Sym};
 use super::observe::{Local, Observer};
@@ -181,8 +181,7 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
             ast::PatKind::Wild | ast::PatKind::Bind { .. } => Ok(None),
             ast::PatKind::Lit(lit) => {
                 let v = self.access_expr(a, span);
-                let mut none = Vec::new();
-                let l = self.expr(lit, &mut none)?;
+                let l = self.leaf(lit)?;
                 Ok(Some(self.compare(hir::BinOp::Eq, v, l, span)))
             }
             ast::PatKind::Range {
@@ -209,12 +208,11 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
                 let t = self.add_expr(hir::ExprKind::First(t), span);
                 let name = self.str_expr(ty, span);
                 let type_test = self.compare(hir::BinOp::Eq, t, name, span);
-                let mut none = Vec::new();
                 let v = self.access_expr(a, span);
-                let lo = self.expr(start, &mut none)?;
+                let lo = self.leaf(start)?;
                 let lo_test = self.compare(hir::BinOp::Ge, v, lo, span);
                 let v = self.access_expr(a, span);
-                let hi = self.expr(end, &mut none)?;
+                let hi = self.leaf(end)?;
                 let op = if *inclusive {
                     hir::BinOp::Le
                 } else {
@@ -323,8 +321,7 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
                 let v = self.access_expr(a, span);
                 let mt = self.call_global(self.syms.getmetatable, vec![v], span);
                 let mt = self.add_expr(hir::ExprKind::First(mt), span);
-                let mut none = Vec::new();
-                let (ty, target) = self.path_expr(path, &mut none)?;
+                let (ty, target) = self.plain_path(path)?;
                 let mut test = Some(self.compare(hir::BinOp::Eq, mt, ty, span));
                 for f in fields {
                     self.observer.field(target, f.name);
@@ -338,8 +335,7 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
             }
             ast::PatKind::Path(path) => {
                 let kind = self.path_kind(path)?;
-                let mut none = Vec::new();
-                let (value, _) = self.path_expr(path, &mut none)?;
+                let (value, _) = self.plain_path(path)?;
                 let v = self.access_expr(a, span);
                 match kind {
                     PathKind::Variant(..) if self.is_unit_variant(&kind) => {
@@ -462,32 +458,33 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
     }
 
     fn observe_path(&mut self, path: &'a ast::Expr) -> Sym<'a, M> {
-        let sym = match &path.kind {
-            K::Name(sym) => *sym,
-            K::SelfType => match self.impls.last() {
-                Some(ctx) => ctx.target.sym,
-                None => return M::Observer::NOTHING,
-            },
-            K::Path { base, name } => {
-                let base_id = self.observe_path(base);
-                let self_base = matches!(base.kind, K::SelfType);
-                return self.observer.member(base_id, self_base, *name);
-            }
-            _ => return M::Observer::NOTHING,
+        let mut members = Vec::new();
+        let mut base = path;
+        while let K::Path { base: lhs, name } = &base.kind {
+            members.push(*name);
+            base = lhs;
+        }
+        let sym = match base.kind {
+            K::Name(sym) => Some(sym),
+            K::SelfType => self.impls.last().map(|ctx| ctx.target.sym),
+            _ => None,
         };
-        let id = self.observed_value(sym);
-        self.observer.reference(path.span, id);
+        let mut id = M::Observer::NOTHING;
+        if let Some(sym) = sym {
+            id = self.observed_value(sym);
+            self.observer.reference(base.span, id);
+        }
+        let mut self_base = matches!(base.kind, K::SelfType);
+        for name in members.into_iter().rev() {
+            id = self.observer.member(id, self_base, name);
+            self_base = false;
+        }
         id
     }
 
     /// Declares a pattern's bindings with one `Let` and brings them into scope. `let_end` is
     /// where a `let` that binds them ends.
-    pub(super) fn emit_binds(
-        &mut self,
-        binds: Vec<Bind>,
-        let_end: Option<u32>,
-        out: &mut Vec<StmtId>,
-    ) {
+    pub(super) fn emit_binds(&mut self, binds: Vec<Bind>, let_end: Option<u32>) {
         if binds.is_empty() {
             return;
         }
@@ -504,7 +501,6 @@ impl<'a, M: Mode<'a>> Lowerer<'a, M> {
             values.push(self.access_expr(access, name.span));
         }
         self.push(
-            out,
             hir::StmtKind::Let {
                 locals: locals.clone(),
                 values: values.into(),

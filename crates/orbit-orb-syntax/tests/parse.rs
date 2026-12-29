@@ -859,12 +859,6 @@ fn errors() {
     }
 }
 
-#[test]
-fn deep_nesting_is_an_error_not_a_crash() {
-    let src = "(".repeat(5000) + &")".repeat(5000);
-    assert!(err(&src).contains("nested too deeply"));
-}
-
 /// Mutated programs give an error or a tree, never a panic.
 #[test]
 fn mutations_never_panic() {

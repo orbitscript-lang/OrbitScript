@@ -139,17 +139,25 @@ pub fn strip_optional(mut ty: &ast::Type) -> (&ast::Type, bool) {
 /// A type as messages write it: `[int]`, `Shape::Circle`, `int | string`.
 pub fn type_text(ty: &ast::Type, strings: &StringPool) -> String {
     let mut s = String::new();
-    write_type(ty, strings, &mut s);
+    write_type(ty, strings, &mut s, 0);
     s
 }
 
-fn write_type(ty: &ast::Type, strings: &StringPool, s: &mut String) {
+/// How many types inside each other a message writes out.
+const MAX_WRITTEN_DEPTH: u32 = 16;
+
+fn write_type(ty: &ast::Type, strings: &StringPool, s: &mut String, depth: u32) {
+    if depth == MAX_WRITTEN_DEPTH {
+        s.push_str("...");
+        return;
+    }
+    let depth = depth + 1;
     let list = |s: &mut String, items: &[ast::Type]| {
         for (i, t) in items.iter().enumerate() {
             if i > 0 {
                 s.push_str(", ");
             }
-            write_type(t, strings, s);
+            write_type(t, strings, s, depth);
         }
     };
     let Some(kind) = ty.kind.as_deref() else {
@@ -180,7 +188,7 @@ fn write_type(ty: &ast::Type, strings: &StringPool, s: &mut String) {
             if group {
                 s.push('(');
             }
-            write_type(inner, strings, s);
+            write_type(inner, strings, s, depth);
             if group {
                 s.push(')');
             }
@@ -191,19 +199,19 @@ fn write_type(ty: &ast::Type, strings: &StringPool, s: &mut String) {
                 if i > 0 {
                     s.push_str(" | ");
                 }
-                write_type(t, strings, s);
+                write_type(t, strings, s, depth);
             }
         }
         TypeKind::Array(t) => {
             s.push('[');
-            write_type(t, strings, s);
+            write_type(t, strings, s, depth);
             s.push(']');
         }
         TypeKind::Map { key, value } => {
             s.push_str("#{[");
-            write_type(key, strings, s);
+            write_type(key, strings, s, depth);
             s.push_str("]: ");
-            write_type(value, strings, s);
+            write_type(value, strings, s, depth);
             s.push('}');
         }
         TypeKind::Record(fields) => {
@@ -212,7 +220,7 @@ fn write_type(ty: &ast::Type, strings: &StringPool, s: &mut String) {
                 s.push_str(if i > 0 { ", " } else { " " });
                 s.push_str(&strings.display(f.name.sym));
                 s.push_str(": ");
-                write_type(&f.ty, strings, s);
+                write_type(&f.ty, strings, s, depth);
             }
             s.push_str(if fields.is_empty() { "}" } else { " }" });
         }
@@ -232,17 +240,17 @@ fn write_type(ty: &ast::Type, strings: &StringPool, s: &mut String) {
                     s.push_str(", ");
                 }
                 s.push_str("...");
-                write_type(r, strings, s);
+                write_type(r, strings, s, depth);
             }
             s.push(')');
             if let Some(r) = ret {
                 s.push_str(" -> ");
-                write_type(r, strings, s);
+                write_type(r, strings, s, depth);
             }
         }
         TypeKind::Rest(t) => {
             s.push_str("...");
-            write_type(t, strings, s);
+            write_type(t, strings, s, depth);
         }
         TypeKind::Error => s.push('?'),
     }
