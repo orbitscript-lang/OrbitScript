@@ -261,8 +261,9 @@ mod tests {
     }
 
     #[test]
-    fn only_native_translates_and_only_on_windows() {
-        assert_eq!(LineEndings::Native.translates(), cfg!(windows));
+    fn only_native_translates_and_only_on_windows_and_uefi() {
+        let crlf = cfg!(any(windows, target_os = "uefi"));
+        assert_eq!(LineEndings::Native.translates(), crlf);
         assert!(!LineEndings::Binary.translates());
     }
 }
