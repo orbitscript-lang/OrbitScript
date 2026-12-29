@@ -15,7 +15,8 @@ name: Platforms
 # - UEFI (ADR-17) has a job of its own, not a row of the matrix: nothing
 #   there can run `cargo test`, so it shares no step with the others. It
 #   lints the `orbit` and `orbit-std` crates for both targets and boots a
-#   program that embeds them in QEMU (tests/uefi/README.md).
+#   program that embeds them in QEMU, then runs the crates' tests and the
+#   script tests in the firmware (tests/uefi/README.md).
 # - The corpus tests (CORPUS_TESTS below) re-parse and re-check the
 #   repository's own files many times over. Their code has nothing
 #   platform-specific, so they run once, on Linux x86_64 in ci.yml.
@@ -138,10 +139,10 @@ jobs:
           cargo +"$msrv" check --workspace --all-targets --locked
 
   uefi:
-    name: UEFI build and boot test
+    name: UEFI build and tests
     if: github.event.pull_request.draft != true
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       # What a UEFI program can turn on (docs/uefi.md).
       UEFI: --locked -p orbit -p orbit-std --no-default-features --features orbit/debug,orbit/locale,orbit/debugger,json
@@ -172,6 +173,16 @@ jobs:
         run: |
           cargo fmt --all --check
           cargo clippy --workspace --locked --target x86_64-unknown-uefi -- -D warnings
+          cargo clippy -p uefi-scripts --locked -- -D warnings
       - name: Boot the test program
         if: success() || failure()
         run: tests/uefi/run.sh
+      - name: Run the standard tests in UEFI
+        if: success() || failure()
+        run: |
+          rust=$(sed -n 's/^const TOOLCHAIN: &str = "\(.*\)";/\1/p' crates/orbit-testkit/src/uefi.rs)
+          rustup toolchain install "$rust" --profile minimal --target x86_64-unknown-uefi --target aarch64-unknown-uefi
+          status=0
+          cargo testkit uefi --jobs 4 || status=1
+          cargo testkit uefi --jobs 4 --arch aarch64 || status=1
+          exit $status

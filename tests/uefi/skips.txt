@@ -1,0 +1,80 @@
+# What `cargo testkit uefi` leaves out, and why.
+#
+#   test PROGRAM NAME          one #[test] function
+#   script FILE all            a script that does not run
+#   script FILE output         runs and ends the same, but prints other text
+#   script FILE soft           runs in the Lua suite's shorter mode
+#   script FILE lines=A-B,..   runs without these lines
+
+test orbit-virtmem/virtmem truncate_drops_each_element_once_when_one_panics # catches a panic
+test orbit/native_attribute numbers_userdata_state_and_panics # catches a panic
+test orbit/orbit tests::host_errors_and_panics_become_script_errors # catches a panic
+
+test orbit/api_surface host_exit_ends_the_process # environment variables
+test orbit/binary_checks the_environment_cannot_lower_the_level # environment variables
+
+test orbit-compiler/programs first_light_programs_compile_to_well_formed_bytecode # the repository's files
+test orbit-lua-syntax/lower lowered_hir_verifies_before_and_after_analysis # the repository's files
+test orbit-lua-syntax/parse first_light_programs_parse # the repository's files
+test orbit-lua-syntax/parse official_suite_parses # the repository's files
+test orbit-lua-syntax/recover broken_files_keep_the_declarations_around_the_break # the repository's files
+test orbit-lua-syntax/recover every_deleted_token_and_every_cut # the repository's files
+test orbit-lua-syntax/recover valid_files_parse_identically_with_recovery # the repository's files
+test orbit-orb-syntax/collect the_first_error_collected_is_the_compilers # the repository's files
+test orbit-orb-syntax/observe scopes_nest_and_handles_come_from_definitions # the repository's files
+test orbit-orb-syntax/recover broken_files_keep_the_items_around_the_break # the repository's files
+test orbit-orb-syntax/recover every_deleted_token_and_every_cut # the repository's files
+test orbit-orb-syntax/recover valid_files_parse_identically_with_recovery # the repository's files
+test orbit-std/orbitscript loadfile_and_dofile_pick_the_language_by_name # the repository's files
+test orbit-std/orbitscript orb_modules_are_on_package_path # the repository's files
+test orbit-std/orbitscript require_finds_orb_modules # the repository's files
+test orbit/verify_compiler verifier_accepts_compiler_output # the repository's files
+
+test orbit-compiler/deep deep_nests_compile # threads
+test orbit-compiler/deep deep_nests_fail_cleanly # threads
+test orbit-lua-syntax/chains long_chains_fit_a_2_mib_stack # threads
+test orbit-lua-syntax/nesting nesting_at_the_limit_fits_a_2_mib_stack # threads
+test orbit-lua-syntax/nesting nesting_needs_no_stack # threads
+test orbit-orb-syntax/chains long_chains_fit_a_2_mib_stack # threads
+test orbit-orb-syntax/nesting a_limit_can_be_set # threads
+test orbit-orb-syntax/nesting nesting_has_no_limit # threads
+test orbit-orb-syntax/nesting unclosed_nesting_is_an_error # threads
+test orbit-runtime/orbit_runtime stdlib::string::pattern::tests::choices_take_no_native_stack # threads
+test orbit-std/json deep_documents_on_a_small_stack_are_an_error # threads
+test orbit-virtmem/virtmem growing_leaves_other_threads_mappings_alone # threads
+test orbit/debugger pause_from_another_thread # threads
+test orbit/interrupt an_interrupted_coroutine_reports_the_interrupt_to_its_host # threads
+test orbit/interrupt interrupt_reaches_hooked_code # threads
+test orbit/interrupt interrupt_stops_endless_loops # threads
+test orbit/interrupt only_a_real_interrupt_is_reported_as_one # threads
+test orbit/native_call deep_recursion_through_it_overflows_cleanly # threads
+test orbit/native_stack a_complex_pattern_works_on_a_small_stack # threads
+test orbit/native_stack a_small_thread_stack_gets_an_error_not_a_crash # threads
+
+# No io or os library, no orbit command, no C modules.
+script diff/exit_close.lua all # os.exit
+script diff/io.lua all # io
+script diff/io_errors.lua all # io
+script diff/locale.lua all # os.date and locales
+script diff/os.lua all # os
+script diff/time_zones.lua all # os.date
+script suite/all.lua all # os; its files run one by one
+script suite/attrib.lua all # io and C modules
+script suite/files.lua all # io
+script suite/heavy.lua all # needs a limit on the process's memory
+script suite/main.lua all # the orbit command
+script suite/verybig.lua all # writes its program to a file
+script suite/db.lua lines=434-436 # io.stdin
+script suite/errors.lua lines=254,272,275,277,280,368 # io's file handles
+
+# Differences docs/uefi.md describes.
+script diff/cstack_depth.lua output # stops at another depth
+script diff/nested_callbacks.lua output # stops at another depth
+script diff/error_bytes.lua output # the system's error messages
+script diff/load.lua output # the system's error messages
+script diff/math_pure.lua output # last digits of the math functions
+script diff/stdlib_math.lua output # the sign of a NaN, last digits
+script diff/stdlib_pack.lua output # the sign of a NaN
+script diff/stdlib_string.lua output # the sign of a NaN
+
+script suite/constructs.lua soft # compiles 400,000 programs, too slow with the firmware's allocator

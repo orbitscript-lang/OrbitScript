@@ -1,0 +1,10 @@
+[package]
+name = "uefi-block-allocator"
+description = "A global allocator for UEFI programs that make many small allocations"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+dlmalloc = "0.2"
+uefi = "0.42"

@@ -7,6 +7,10 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use orbit::{Chunk, Config, Error, Isolate, Runtime, Table};
+use uefi_block_allocator::{BlockAllocator, check};
+
+#[global_allocator]
+static ALLOCATOR: BlockAllocator = BlockAllocator::new();
 
 /// The configuration, on the disk the program was started from.
 const CONFIG: &str = "\\config.orb";
@@ -29,6 +33,8 @@ fn main() {
     running_out_of_memory_is_an_error();
     deep_calls_are_an_error();
     deeply_nested_source_compiles();
+    check::survives_interrupts();
+    check::gives_memory_back(&ALLOCATOR);
 
     println!("orbit-uefi: passed");
     shut_down();

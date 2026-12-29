@@ -46,6 +46,30 @@ orbit_std::install(&mut iso, &orbit_std::Options::default())?;
 - **Before leaving boot services,** drop every isolate. The firmware's allocator, which holds the heap, is gone after `ExitBootServices`.
 - **Panics** can't be caught and end the program, so report errors from scripts (`orbit::Error`) rather than unwrapping them.
 
+## The allocator
+
+We recommend setting a global allocator. By default `std` passes every allocation to the firmware, whose allocator is made for programs that need few. That suits a scripting engine badly: OrbitScript makes many small allocations, for strings and tables and above all while compiling.
+
+Copy [`tests/uefi/allocator`](../tests/uefi/allocator/), a small crate that takes memory from the firmware 1 MiB or more at a time and divides it up with the [`dlmalloc`](https://crates.io/crates/dlmalloc) crate:
+
+```rust
+use uefi_block_allocator::BlockAllocator;
+
+#[global_allocator]
+static ALLOCATOR: BlockAllocator = BlockAllocator::new();
+```
+
+| In QEMU on x86_64 | Firmware's allocator | Block allocator |
+|---|---|---|
+| Compiling 60,000 one-line scripts | 7 s | 3 s |
+| The Lua suite's `constructs.lua`, which compiles about 400,000 programs | 136 s | 53 s |
+
+A short configuration script runs well either way.
+
+- It uses the `uefi` crate, and needs the entry point above, which gives that crate the system table before anything allocates.
+- It keeps most of what the program frees, to use again. A program that returns to the firmware calls `ALLOCATOR.release()` last, to give the empty blocks back. One that starts an operating system needn't.
+- Event callbacks may allocate. It holds them back while it works.
+
 ## The standard library
 
 Both languages use the same library. [`tests/uefi/disk/library.lua`](../tests/uefi/disk/library.lua) calls every function listed as working.
@@ -68,4 +92,5 @@ What differs from other systems:
 - **`loadfile`, `dofile` and `require`** read from the volume the program was started from. Paths use `\`, as in `\config.orb`; a path with `/` in it is taken for a firmware device path and isn't found.
 - **`require`** looks in the root of that volume: `package.path` starts as `\?.lua;\?\init.lua;\?.orb;\?\init.orb`, so `require("boot.settings")` finds `\boot\settings.orb`. A program started from the UEFI Shell also takes `LUA_PATH` from the shell's variables, unless `Options::ignore_env` is set.
 - **Reading the keyboard doesn't work.** `debug.debug`, and `loadfile` and `dofile` without a file name, wait for an end of line or of input that the firmware's keyboard never sends.
+- **Floating point.** The math functions are Rust's own there, not a C library's, so the last digit of a result can differ. Rust's x86_64 UEFI target also computes every `float` operation in software, which is slower and gives NaNs another sign (`0/0` prints `nan` where Linux on x86_64 prints `-nan`). Integers are not affected, nor is ARM64's arithmetic.
 - **Locale.** There is only the C locale.
