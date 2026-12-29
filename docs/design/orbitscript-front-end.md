@@ -27,7 +27,7 @@ Where the language design is silent, the lexer chooses:
 
 ## Parser
 
-A recursive descent grammar with precedence climbing for expressions, run by a loop so that nested code can't overflow the stack. A method that needs a nested expression or block starts it and takes what comes after as a closure, which waits on a heap-allocated stack instead of the native one:
+A recursive descent grammar with precedence climbing for expressions, run by a loop so that nesting has no limit but memory. A method that needs a nested expression or block starts it and takes what comes after as a closure, which waits on a heap-allocated stack instead of the native one:
 
 ```rust
 self.expr(move |p, cond| {
@@ -35,10 +35,10 @@ self.expr(move |p, cond| {
 })
 ```
 
-`src/parser/walk.rs` has the loop and the rules. Lowering (`src/lower/walk.rs`) works the same way.
+`src/parser/walk.rs` has the loop and the rules. Lowering (`src/lower/walk.rs`) and `orbit-compiler` (`src/walk.rs`) work the same way.
 
 - **Patterns are the exception.** They are parsed and lowered recursively, up to 32 levels, because the code for a nested pattern grows with the square of its depth.
-- **Nesting is limited** (`ParseOptions::max_depth`, 200 by default) for the sake of what recurses over the result. The checker and the formatter set limits of their own, which fit a 2 MiB stack in a debug build. Going past the limit ends the parse, even with recovery.
+- **Tools set a limit** (`ParseOptions::max_depth`): the checker and the formatter recurse over the tree, so they accept only what fits a 2 MiB stack in a debug build. Going past it ends the parse, even with recovery.
 
 Precedence, low to high, is Rust's table with OrbitScript's additions: `||`, `&&`, comparisons, `|`, `^`, `&`, `<<` `>>`, `+` `-` `~`, `*` `/` `\` `%`, prefix `-` `!` `~` `#`, `**` (right-associative), then postfix calls, fields, indexing and `?`.
 
