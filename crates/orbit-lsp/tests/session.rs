@@ -532,3 +532,33 @@ fn scripts_check_clean() {
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
+
+/// However deeply a document nests, it is checked like any other, and doesn't crash the server.
+#[test]
+fn deeply_nested_documents_are_checked() {
+    let (mut s, dir) = Server::start("lsp-deep");
+    s.initialize(&dir, &["utf-16"]);
+    for (file, text) in [
+        (
+            "scopes.orb",
+            format!(
+                "fn g() {{}}\nfn f() {{ {}g(); }}\n",
+                "scope ".repeat(40_000)
+            ),
+        ),
+        (
+            "optional.orb",
+            format!("let x: int{} = 1;\n", "?".repeat(100_000)),
+        ),
+    ] {
+        let doc = uri(&dir, file);
+        s.open(&doc, "orbitscript", &text);
+        let diags = s.diagnostics(&doc);
+        // Severity 1 is an error.
+        assert!(
+            diags.iter().all(|d| d["severity"] != 1),
+            "{file}: {diags:?}"
+        );
+    }
+    assert_eq!(s.stop(), 0);
+}

@@ -87,6 +87,9 @@ const SHAPES: &[Shape] = &[
     ("types", |n| {
         format!("let x: {}int{} = [];", "[".repeat(n), "]".repeat(n))
     }),
+    ("optional types", |n| {
+        format!("let x: int{} = 1;", "?".repeat(n))
+    }),
 ];
 
 /// Runs `f` on a thread with a small stack.
