@@ -2597,6 +2597,14 @@ impl<'s> Stack<'s> {
         self.ctx.locale().decimal_point().into()
     }
 
+    /// Whether the isolate's native stack budget
+    /// (`orbit::Config::native_stack_limit`) is used up here. A native that
+    /// recurses as deep as its input nests checks it at each level and
+    /// gives an error once it is; calls into scripts check it themselves.
+    pub fn native_stack_exhausted(&self) -> bool {
+        crate::vm::stack_here() < self.ctx.vm.rt.host.limits.stack_floor
+    }
+
     /// Whether `os.setlocale` changes this isolate's locale or the
     /// process's.
     pub fn locale_mode(&self) -> LocaleMode {
