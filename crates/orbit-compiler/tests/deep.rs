@@ -1,8 +1,7 @@
-//! HIR nested as deep as memory allows compiles on a small stack: neither its analysis nor the
-//! compiler recurses.
+//! Source nested as deep as memory allows compiles on a small stack: no pass from Lua source to
+//! bytecode recurses. (`load` keeps Lua's limit of 200 levels; these tests raise it.)
 
 use orbit_compiler::compile;
-use orbit_hir::Chunk;
 use orbit_lua_syntax::{ParseOptions, lower, parse_with};
 
 type Nest = (&'static str, fn(usize) -> String);
@@ -52,49 +51,46 @@ const TOO_MANY_REGISTERS: &[Nest] = &[
 
 const LEVELS: usize = 5_000;
 
-/// The HIR of `src`, not analysed yet. The front end gets a stack that any recursion fits.
-fn hir(src: String) -> Chunk {
-    let parse = move || {
-        let options = ParseOptions {
-            max_depth: u32::MAX,
-            ..ParseOptions::default()
-        };
-        let ast = parse_with("=deep", src.as_bytes(), &options).unwrap();
-        lower(ast, src.as_bytes()).unwrap()
+fn load(src: &str) -> Result<(), String> {
+    let options = ParseOptions {
+        max_depth: u32::MAX,
+        ..ParseOptions::default()
     };
-    std::thread::Builder::new()
-        .stack_size(1 << 30)
-        .spawn(parse)
-        .unwrap()
-        .join()
-        .unwrap()
+    let ast = parse_with("=deep", src.as_bytes(), &options).map_err(|e| e.to_string())?;
+    let mut chunk = lower(ast, src.as_bytes()).map_err(|e| e.to_string())?;
+    orbit_hir::analyze(&mut chunk).map_err(|e| e.message)?;
+    compile(&chunk).map(drop).map_err(|e| e.to_string())
 }
 
-/// Analyses and compiles `chunk` on a small stack.
-fn compile_on_small_stack(mut chunk: Chunk) -> Result<(), String> {
-    let run = move || {
-        orbit_hir::analyze(&mut chunk).map_err(|e| e.message)?;
-        compile(&chunk).map(drop).map_err(|e| e.to_string())
-    };
+fn on_small_stack(f: fn()) {
     std::thread::Builder::new()
         .stack_size(128 << 10)
-        .spawn(run)
+        .spawn(f)
         .unwrap()
         .join()
-        .unwrap()
+        .unwrap();
 }
 
 #[test]
 fn deep_nests_compile() {
-    for (name, nest) in NESTS {
-        assert_eq!(compile_on_small_stack(hir(nest(LEVELS))), Ok(()), "{name}");
-    }
+    on_small_stack(|| {
+        for (name, nest) in NESTS {
+            assert_eq!(load(&nest(LEVELS)), Ok(()), "{name}");
+        }
+    });
 }
 
 #[test]
 fn deep_nests_fail_cleanly() {
-    for (name, nest) in TOO_MANY_REGISTERS {
-        let e = compile_on_small_stack(hir(nest(LEVELS))).unwrap_err();
-        assert!(e.contains("too many registers"), "{name}: {e}");
-    }
+    on_small_stack(|| {
+        for (name, nest) in TOO_MANY_REGISTERS {
+            let e = load(&nest(LEVELS)).unwrap_err();
+            assert!(e.contains("too many registers"), "{name}: {e}");
+        }
+        for (name, nest) in NESTS.iter().chain(TOO_MANY_REGISTERS) {
+            // Cut off in the middle, so what is parsed so far is dropped.
+            let src = nest(LEVELS);
+            assert!(load(&src[..src.len() / 2]).is_err(), "half of {name}");
+        }
+    });
 }
