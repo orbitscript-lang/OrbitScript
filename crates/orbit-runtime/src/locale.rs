@@ -94,7 +94,7 @@ impl CharTables {
 }
 
 /// The C locale's tables, built at compile time.
-pub(crate) static C_TABLES: CharTables = {
+static C_TABLES: CharTables = {
     let mut t = CharTables {
         classes: [0; 256],
         upper: [0; 256],

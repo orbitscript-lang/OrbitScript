@@ -51,40 +51,6 @@ fn a_small_thread_stack_gets_an_error_not_a_crash() {
     eprintln!("levels before the budget ran out: {}", out[2]);
 }
 
-/// String patterns recurse up to 200 calls of the matcher, tens of KiB.
-/// With less than that left of a small stack, a pattern is too complex
-/// sooner, while an ordinary pattern works however deep the calls are.
-#[test]
-fn a_deep_pattern_gets_an_error_on_a_small_stack() {
-    std::thread::Builder::new()
-        .stack_size(128 << 10)
-        .spawn(|| {
-            let mut iso =
-                Runtime::new().new_isolate(Config::default().native_stack_limit(64 << 10));
-            orbit_std::install(&mut iso, &orbit_std::Options::default()).unwrap();
-            iso.exec(Chunk::new(
-                "local s, p = ('a'):rep(199), ('a?'):rep(199)
-                 local deep, message, levels = {}, nil, 0
-                 local function f()
-                   levels = levels + 1
-                   local ok, e = pcall(string.find, s, p)
-                   deep[levels] = ok
-                   if not ok then message = e end
-                   assert(('key = value'):match('^(%w+)%s*=%s*(%w+)$') == 'key')
-                   s:gsub('^a', f)
-                 end
-                 local ok, e = pcall(f)
-                 assert(not ok and e:find('C stack overflow'), e)
-                 assert(levels > 3 and not deep[levels])
-                 assert(message:find('pattern too complex'), message)",
-            ))
-            .unwrap_or_else(|e| panic!("{e}"));
-        })
-        .unwrap()
-        .join()
-        .unwrap();
-}
-
 /// Each kind of nested call, as a chunk that defines `f(d)`: `f` calls
 /// `mark()` and then, while `d > 0`, calls itself one level deeper through
 /// that kind of call. A row the interpreter runs without nesting on the

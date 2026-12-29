@@ -624,16 +624,6 @@ impl<'s> Stack<'s> {
         self.ctx.locale()
     }
 
-    /// What string patterns match by in this isolate: its locale, and how
-    /// far down the native stack a match may recurse.
-    #[inline]
-    pub(crate) fn pattern_context(&self) -> crate::stdlib::string::pattern::Context<'_> {
-        crate::stdlib::string::pattern::Context {
-            chars: self.ctx.locale().chars(),
-            stack_floor: self.ctx.vm.rt.host.limits.stack_floor,
-        }
-    }
-
     /// Upvalue `i` (1-based) of the running native closure if it is a
     /// string, as a handle.
     #[inline]

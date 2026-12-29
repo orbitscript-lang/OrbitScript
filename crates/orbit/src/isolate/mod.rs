@@ -149,9 +149,9 @@ impl Config {
     /// native function, a library function such as `string.gsub`, or a C
     /// module calls a script function, the call nests on the native stack.
     /// Past this budget, or past 200 nested levels, the call that would go
-    /// deeper raises the script error `C stack overflow`. String patterns
-    /// and `std.json` recurse too and also give an error rather than go
-    /// past it. A native of the host's that recurses can ask
+    /// deeper raises the script error `C stack overflow`. `std.json`
+    /// recurses too and also gives an error rather than go past it. A
+    /// native of the host's that recurses can ask
     /// [`Stack::native_stack_exhausted`](crate::stack::Stack::native_stack_exhausted).
     ///
     /// The thread that runs scripts needs this budget plus room for the
