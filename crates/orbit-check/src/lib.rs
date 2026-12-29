@@ -126,6 +126,12 @@ impl Default for Config {
 /// rebuilding it.
 const MIN_TYPES_LIMIT: usize = 1 << 12;
 
+/// Runs `f`, a step of a recursion over code or types. When little is left of the native stack,
+/// `f` gets a new one from the heap, so nesting has no limit but memory.
+fn deep<T>(f: impl FnOnce() -> T) -> T {
+    stacker::maybe_grow(128 << 10, 2 << 20, f)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
     Stale,
@@ -455,6 +461,7 @@ impl Workspace {
         }
         let name = path.display().to_string();
         let options = orbit_orb_syntax::ParseOptions {
+            max_depth: u32::MAX,
             type_trees: true,
             stub: is_stub(&path),
             doc_comments: true,
@@ -575,7 +582,7 @@ impl Workspace {
             diagnostics.retain(|d| d.code == code::SYNTAX);
         }
         pragmas.apply(&ast.source, strict, &mut diagnostics);
-        // Added after the pragmas so that none can hide them; see `covers`.
+        // Added after the pragmas so that none can hide them; see `covers_key`.
         let mut covered: HashSet<_> = diagnostics.iter().map(covers_key).collect();
         for e in compile_errors {
             if covered.insert(covers_key(&e)) {

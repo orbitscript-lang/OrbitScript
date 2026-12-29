@@ -46,7 +46,18 @@ export RUSTFLAGS="-C instrument-coverage"
 export CARGO_TARGET_DIR="$cov/target"
 ref=$root/target/reference-lua
 
+# The executables the cargo test runs below build, from Cargo's own report:
+# where Cargo puts test binaries changed (Cargo 1.100 moved them from
+# target/debug/deps to target/debug/build/<package>/<hash>/out).
+built=$cov/executables.txt
+: >"$built"
+record_tests() {
+    cargo test "$@" --no-run --message-format=json-render-diagnostics |
+        sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' >>"$built"
+}
+
 echo "== the workspace's tests, instrumented" >&2
+record_tests --locked --workspace --features orbit-std/ffi
 cargo test --locked --workspace --features orbit-std/ffi
 
 echo "== an instrumented layout" >&2
@@ -66,9 +77,11 @@ testkit diff --reference "$ref/bin/lua5.5" --interp "$layout/bin/orbit" || true
 testkit diff --corpus tests/diff/compat --reference "$ref/bin/lua5.5" \
     --interp "$layout/bin/orbit" || true
 echo "== the C host tests" >&2
+record_tests --locked -p orbit-capi --features orbit-capi/debugger --test chost
 ORBIT_LIBORBIT="$lib" cargo test --locked -p orbit-capi --features orbit-capi/debugger \
     --test chost -- --ignored
 echo "== the C module tests" >&2
+record_tests --locked -p orbit-cli --test c_modules
 ORBIT_BIN_DIR="$layout/bin" ORBIT_LIBORBIT="$lib" \
     cargo test --locked -p orbit-cli --test c_modules -- --include-ignored
 echo "== the C API programs" >&2
@@ -89,8 +102,7 @@ while IFS= read -r f; do
     "$tools/llvm-cov" export -format=lcov -skip-branches -instr-profile "$cov/coverage.profdata" \
         -object "$f" --ignore-filename-regex='/\.cargo/|/rustc/' \
         >"$cov/lcov/$n.lcov" 2>>"$cov/llvm-cov.log" || rm -f "$cov/lcov/$n.lcov"
-done < <(find "$cov/target/debug" "$cov/target/debug/deps" -maxdepth 1 -type f -executable \
-    ! -name '*.so' ! -name '*.d'; find "$layout/bin" "$layout/lib" -type f)
+done < <(sort -u "$built"; find "$layout/bin" "$layout/lib" -type f)
 
 rm -rf "$cov/report"
 status=0

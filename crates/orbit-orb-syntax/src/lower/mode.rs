@@ -27,7 +27,7 @@ use super::observe::{Nothing, Observer};
 /// What a lowering walk is for: what it does at an error (the reporter) and whom it tells
 /// about the names it resolves (the observer, see [`super::observe`]). A mode only names
 /// types; it has no values. `'a` is the syntax tree's lifetime.
-pub(super) trait Mode<'a> {
+pub(super) trait Mode<'a>: 'a {
     type Reporter: Reporter + Default;
     type Observer: Observer<'a>;
 }

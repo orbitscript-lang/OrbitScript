@@ -81,6 +81,8 @@ pub fn format_range(src: &[u8], range: Span, options: Options) -> Result<Option<
 
 fn parse(src: &[u8], options: Options) -> Result<Ast, Error> {
     let opts = ParseOptions {
+        // Nothing here recurses over the code.
+        max_depth: u32::MAX,
         type_trees: true,
         keep_trivia: true,
         stub: options.stub,

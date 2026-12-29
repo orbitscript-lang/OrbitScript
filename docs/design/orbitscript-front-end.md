@@ -23,11 +23,23 @@ Where the language design is silent, the lexer chooses:
 - **No leading-dot floats** (`.5`), as in Rust; `1..10` lexes as a range.
 - **Raw names.** `r#name` is an identifier token even when `name` is a keyword (`r#match`); `r#_`, `r#self` and `r#Self` are errors. Inside a template hole, `r#` followed by a letter is a raw name, not a raw string.
 - **`#!` first line** is skipped, as the standalone Lua interpreter does for scripts.
-- **Templates** (`f"..."`) are split by the lexer into literal text and holes. A hole's expression is kept as a source range, and the parser parses it in place (so spans and lines are right). Brackets nest inside a hole and strings and byte literals inside it are skipped whole, so `{t[#{a: 1}.a]}`, `{m["}"]}` and `{b'}'}` work. The format spec starts at the first `:` at bracket depth 0 that isn't part of `::`.
+- **Templates** (`f"..."`) are split by the lexer into literal text and holes. A hole's expression is kept as a source range, and the parser parses it in place (so spans and lines are right). Brackets nest inside a hole and strings and byte literals inside it are skipped whole, so `{t[#{a: 1}.a]}`, `{m["}"]}` and `{b'}'}` work. A template in a hole is lexed again when the hole is parsed, so nesting templates `n` deep takes time in the square of `n`. The format spec starts at the first `:` at bracket depth 0 that isn't part of `::`.
 
 ## Parser
 
-Recursive descent for items and statements, precedence climbing for expressions, with a depth limit (200) so deep nesting is an error, not a stack overflow.
+A recursive descent grammar with precedence climbing for expressions, run by a loop so that nesting has no limit but memory. A method that needs a nested expression or block starts it and takes what comes after as a closure, which waits on a heap-allocated stack instead of the native one:
+
+```rust
+self.expr(move |p, cond| {
+    p.block(move |p, body| p.give_expr(start, ExprKind::While { label, cond, body }))
+})
+```
+
+`src/parser/walk.rs` has the loop and the rules. Lowering (`src/lower/walk.rs`) and `orbit-compiler` (`src/walk.rs`) work the same way.
+
+- **Patterns are the exception.** They are parsed and lowered recursively, up to 32 levels, because the code for a nested pattern grows with the square of its depth.
+- **The checker recurses, with no limit either.** Its functions work out a type from the types of the parts, which is hard to read as a loop. So its recursive functions run through `deep` (`orbit-check/src/lib.rs`), which switches to a new stack from the heap, with the `stacker` crate, when little of the native one is left.
+- **A tool can set a limit** (`ParseOptions::max_depth`), as `orbitc --hir` does. Going past it ends the parse, even with recovery.
 
 Precedence, low to high, is Rust's table with OrbitScript's additions: `||`, `&&`, comparisons, `|`, `^`, `&`, `<<` `>>`, `+` `-` `~`, `*` `/` `\` `%`, prefix `-` `!` `~` `#`, `**` (right-associative), then postfix calls, fields, indexing and `?`.
 

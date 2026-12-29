@@ -1,12 +1,13 @@
 //! Expressions: values into registers, multiple results, calls and conditions.
 
-use orbit_bytecode::{Const, Constant, MULTI, Op, Origin, cast};
+use orbit_bytecode::{Const, MULTI, Op, cast};
 use orbit_hir::{
     BinOp, CaptureId, Cast, CastKind, ExprId, ExprKind, ExprList, LocalId, StrId, TableEntry, UnOp,
 };
 
 use crate::consts::{self, ConstVal};
-use crate::func::{FuncState, Label, Result, Slot};
+use crate::func::{ConstKey, FuncState, Label, Name, Origin, Result, Slot};
+use crate::walk::{Step, Task};
 
 /// How many values an expression list must produce.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,24 +20,31 @@ pub(crate) enum Want {
 /// Positional table entries are stored in batches of this many.
 const SETLIST_BATCH: usize = 50;
 
-/// How deep [`FuncState::expr_to`] recurses into chains (`a + b + c`, `a.b(c)[d]`) before it
-/// compiles the rest of a chain in a loop ([`FuncState::chain_to`]). A chain is a tree as deep
-/// as it is long, so recursing all the way could overflow the stack. Shorter chains compile
-/// as before, register for register.
-const CHAIN_DEPTH: u32 = 32;
+/// The register a value is in, and where the value came from, for messages.
+pub(crate) type Value = (u8, Option<Origin>);
 
-/// A chain link's left operand, already computed by [`FuncState::chain_to`]: the next
-/// [`FuncState::expr_to`] or [`FuncState::expr_any`] of `e` takes it from `reg`.
-#[derive(Debug)]
-pub(crate) struct Ready {
-    e: ExprId,
-    reg: u8,
-    origin: Option<Origin>,
-    /// Where its instructions start, for [`FuncState::consumed_at`].
-    from: usize,
+/// A table constructor being compiled.
+#[derive(Clone, Copy)]
+struct Table {
+    dst: u8,
+    /// The first register of the positional values waiting to be stored.
+    base: usize,
+    /// How many wait, and the first one's index in the table.
+    pending: usize,
+    next_index: u32,
 }
 
-impl FuncState<'_> {
+/// A chain of `..` being compiled.
+struct Concat {
+    dst: u8,
+    first: u8,
+    parts: Vec<ExprId>,
+    /// Where each operator is.
+    ops: Vec<u32>,
+    origins: Vec<Option<Origin>>,
+}
+
+impl<'a> FuncState<'a> {
     /// The compile-time value of `e`, if it has one.
     pub(crate) fn const_of(&self, e: ExprId) -> Option<ConstVal> {
         match &self.f.expr(e).kind {
@@ -45,88 +53,26 @@ impl FuncState<'_> {
                 _ => None,
             },
             ExprKind::Capture(c) => self.capture_const(*c),
-            // A link of a long chain that `chain_to` computed (no other kind folds).
-            ExprKind::Binary { .. } if self.is_ready(e) => None,
-            // Most chains are one link long.
-            ExprKind::Binary { op, lhs, rhs }
-                if !matches!(self.f.expr(*lhs).kind, ExprKind::Binary { .. }) =>
-            {
-                consts::fold_arith(*op, self.const_of(*lhs)?, self.const_of(*rhs)?)
-            }
-            ExprKind::Binary { .. } => consts::fold_chain(
-                e,
-                |e| match self.f.expr(e).kind {
-                    ExprKind::Binary { op, lhs, rhs } if !self.is_ready(e) => Some((op, lhs, rhs)),
-                    _ => None,
-                },
-                |e| self.const_of(e),
-            ),
-            ExprKind::Unary { op, expr } => consts::fold_unary(*op, self.const_of(*expr)?),
-            _ => consts::fold(self.f, &[], e),
+            ExprKind::Binary { .. } | ExprKind::Unary { .. } => self.folded[e.index()],
+            kind => consts::literal(kind),
         }
     }
 
-    fn is_ready(&self, e: ExprId) -> bool {
-        self.ready.as_ref().is_some_and(|r| r.e == e)
-    }
-
-    /// `e`'s register and origin if [`FuncState::chain_to`] computed it already.
-    fn take_ready(&mut self, e: ExprId) -> Option<(u8, Option<Origin>)> {
-        if !self.is_ready(e) {
-            return None;
+    /// Whether evaluating `e` evaluates no other expression, so that it needs no task.
+    fn is_simple(&self, e: ExprId) -> bool {
+        match self.f.expr(e).kind {
+            ExprKind::Binary { .. } | ExprKind::Unary { .. } => self.folded[e.index()].is_some(),
+            ExprKind::VarargIndex(_)
+            | ExprKind::Index { .. }
+            | ExprKind::Call { .. }
+            | ExprKind::MethodCall { .. }
+            | ExprKind::Table(_)
+            | ExprKind::And { .. }
+            | ExprKind::Or { .. }
+            | ExprKind::First(_)
+            | ExprKind::Cast { .. } => false,
+            _ => true,
         }
-        self.ready.take().map(|r| (r.reg, r.origin))
-    }
-
-    /// Where the instructions computing `e` start, or will: for [`FuncState::consumed_at`].
-    fn start_of(&self, e: ExprId) -> usize {
-        match &self.ready {
-            Some(r) if r.e == e => r.from,
-            _ => self.next_pc(),
-        }
-    }
-
-    /// The rest of a long chain, for [`FuncState::expr_to`] past [`CHAIN_DEPTH`]: `e` into
-    /// `dst`, where `e`'s left operand is a chain link too. The links below `e` are computed
-    /// one at a time, innermost first, into one temporary, each taking the one below it from
-    /// there as [`Ready`]; then `e` itself takes the last of them.
-    #[inline(never)]
-    fn chain_to(&mut self, e: ExprId, dst: u8) -> Result<Option<Origin>> {
-        let mut links = Vec::new();
-        let mut link = self.f.expr(e).kind.chain_lhs().expect("a chain link");
-        while let Some(lhs) = self.f.expr(link).kind.chain_lhs() {
-            links.push(link);
-            link = lhs;
-        }
-        self.with_temps(|c| {
-            // `dst` itself when it is the top temporary, as the links' own operands would be.
-            let t = if dst as usize + 1 == c.free && dst as usize >= c.active {
-                dst
-            } else {
-                c.alloc()?
-            };
-            let mut below: Option<Ready> = None;
-            for &link in links.iter().rev() {
-                let from = c.next_pc();
-                c.ready = below.take();
-                let origin = c.expr_to(link, t);
-                // A link that folded or never read its operand leaves it.
-                c.ready = None;
-                below = Some(Ready {
-                    e: link,
-                    reg: t,
-                    origin: origin?,
-                    from,
-                });
-            }
-            // `e` itself as a short chain, its left operand ready.
-            c.ready = below;
-            let depth = std::mem::replace(&mut c.chain_depth, 0);
-            let origin = c.expr_to(e, dst);
-            c.chain_depth = depth;
-            c.ready = None;
-            origin
-        })
     }
 
     fn is_multi(&self, e: ExprId) -> bool {
@@ -135,47 +81,69 @@ impl FuncState<'_> {
 
     /// Evaluates `e` into some register: an uncaptured local's own register, or a new
     /// temporary on top of the stack.
-    pub(crate) fn expr_any(&mut self, e: ExprId) -> Result<(u8, Option<Origin>)> {
-        if let Some(ready) = self.take_ready(e) {
-            return Ok(ready);
-        }
+    pub(crate) fn expr_any(
+        &mut self,
+        e: ExprId,
+        then: impl FnOnce(&mut Self, Value) -> Result<Step> + 'a,
+    ) -> Result<Step> {
         if let ExprKind::Local(l) = self.f.expr(e).kind {
             if let Slot::Reg(r) = self.slots[l.index()] {
-                return Ok((r, self.local_origin(l)));
+                let origin = self.local_origin(l);
+                return then(self, (r, origin));
             }
         }
-        let r = self.alloc()?;
-        let origin = self.expr_to(e, r)?;
-        Ok((r, origin))
+        self.expr_temp(e, then)
     }
 
     /// Like [`Self::expr_any`], but a value that needs a temporary is computed straight into
     /// `dst` when `dst` is the top temporary (the instruction that consumes it writes `dst`
     /// last, so nothing else can observe the early write).
-    fn operand(&mut self, e: ExprId, dst: u8) -> Result<(u8, Option<Origin>)> {
+    fn operand(
+        &mut self,
+        e: ExprId,
+        dst: u8,
+        then: impl FnOnce(&mut Self, Value) -> Result<Step> + 'a,
+    ) -> Result<Step> {
         let is_reg_local = matches!(self.f.expr(e).kind, ExprKind::Local(l) if matches!(self.slots[l.index()], Slot::Reg(_)));
         if !is_reg_local && dst as usize + 1 == self.free && dst as usize >= self.active {
-            let origin = self.expr_to(e, dst)?;
-            return Ok((dst, origin));
+            return self.expr_to(e, dst, move |c, origin| then(c, (dst, origin)));
         }
-        self.expr_any(e)
+        self.expr_any(e, then)
+    }
+
+    /// [`Self::operand`] for an instruction that may have no destination.
+    fn scratch_operand(
+        &mut self,
+        e: ExprId,
+        dst: Option<u8>,
+        then: impl FnOnce(&mut Self, Value) -> Result<Step> + 'a,
+    ) -> Result<Step> {
+        match dst {
+            Some(dst) => self.operand(e, dst, then),
+            None => self.expr_any(e, then),
+        }
     }
 
     /// Evaluates `e` into a new temporary register, even if it's a local.
-    pub(crate) fn expr_temp(&mut self, e: ExprId) -> Result<(u8, Option<Origin>)> {
+    pub(crate) fn expr_temp(
+        &mut self,
+        e: ExprId,
+        then: impl FnOnce(&mut Self, Value) -> Result<Step> + 'a,
+    ) -> Result<Step> {
         let r = self.alloc()?;
-        let origin = self.expr_to(e, r)?;
-        Ok((r, origin))
+        self.expr_to(e, r, move |c, origin| then(c, (r, origin)))
     }
 
     /// Whether writing `dst` before the whole expression is evaluated could change what it
     /// reads (only matters when `dst` is a live local).
-    fn writes_dst_early(&self, e: ExprId) -> bool {
-        match &self.f.expr(e).kind {
-            ExprKind::Table(_) | ExprKind::And { .. } | ExprKind::Or { .. } => true,
-            ExprKind::First(inner) => self.writes_dst_early(*inner),
-            _ => false,
+    fn writes_dst_early(&self, mut e: ExprId) -> bool {
+        while let ExprKind::First(inner) = self.f.expr(e).kind {
+            e = inner;
         }
+        matches!(
+            self.f.expr(e).kind,
+            ExprKind::Table(_) | ExprKind::And { .. } | ExprKind::Or { .. }
+        )
     }
 
     fn load_const(&mut self, v: ConstVal, dst: u8) -> Result<Option<Origin>> {
@@ -190,119 +158,118 @@ impl FuncState<'_> {
                 Ok(value) => {
                     self.emit(Op::LoadInt { dst, value });
                 }
-                Err(_) => self.load_constant(dst, Constant::Int(i))?,
+                Err(_) => self.load_constant(dst, ConstKey::Int(i))?,
             },
-            ConstVal::Float(x) => self.load_constant(dst, Constant::Float(x))?,
+            ConstVal::Float(x) => self.load_constant(dst, ConstKey::Float(x.to_bits()))?,
             ConstVal::Str(s) => {
                 self.load_str(dst, s)?;
-                return Ok(Some(Origin::Constant(self.name_bytes(s))));
+                return Ok(Some(Origin::Constant(s.into())));
             }
         }
         Ok(None)
     }
 
     /// Evaluates `e` (truncated to one value) into register `dst`, which the caller has
-    /// allocated or which is a live local. Returns where the value came from, for messages.
-    pub(crate) fn expr_to(&mut self, e: ExprId, dst: u8) -> Result<Option<Origin>> {
-        if let Some((reg, origin)) = self.take_ready(e) {
-            if reg != dst {
-                self.emit(Op::Move { dst, src: reg });
-            }
-            return Ok(origin);
+    /// allocated or which is a live local. `then` gets where the value came from, for messages.
+    pub(crate) fn expr_to(
+        &mut self,
+        e: ExprId,
+        dst: u8,
+        then: impl FnOnce(&mut Self, Option<Origin>) -> Result<Step> + 'a,
+    ) -> Result<Step> {
+        if self.is_simple(e) {
+            let origin = self.simple_to(e, dst)?;
+            return then(self, origin);
         }
-        let expr = self.f.expr(e);
-        self.at(expr.span);
-        if (dst as usize) < self.active && self.writes_dst_early(e) {
-            return self.with_temps(|c| {
-                let (t, origin) = c.expr_temp(e)?;
-                c.emit(Op::Move { dst, src: t });
-                Ok(origin)
-            });
-        }
+        self.then(move |c| {
+            let origin = c.last_origin.take();
+            then(c, origin)
+        });
+        self.start(Task::Expr(e, dst))
+    }
+
+    /// [`Self::expr_to`] for an expression that [`Self::is_simple`].
+    fn simple_to(&mut self, e: ExprId, dst: u8) -> Result<Option<Origin>> {
+        self.at(self.f.expr(e).span);
         if let Some(v) = self.const_of(e) {
             // A `<const>` local that folds to a string keeps its name as a constant; other
             // folded values have no name to report.
             return self.load_const(v, dst);
         }
-        let link = match self.f.expr(e).kind.chain_lhs() {
-            Some(lhs)
-                if self.chain_depth >= CHAIN_DEPTH
-                    && !self.is_ready(lhs)
-                    && self.f.expr(lhs).kind.chain_lhs().is_some() =>
-            {
-                return self.chain_to(e, dst);
-            }
-            lhs => u32::from(lhs.is_some()),
-        };
-        // One call of `expr_kind_to`, so that it stays inlined here.
-        self.chain_depth += link;
-        let origin = self.with_temps(|c| c.expr_kind_to(e, dst));
-        self.chain_depth -= link;
-        origin
-    }
-
-    /// [`Self::expr_to`] by the expression's kind, leaving its temporaries allocated. The
-    /// larger kinds are compiled out of line so that this frame, which every level of a nested
-    /// expression passes through, stays small (in debug builds especially).
-    fn expr_kind_to(&mut self, e: ExprId, dst: u8) -> Result<Option<Origin>> {
-        let expr = self.f.expr(e);
-        let at = expr.at;
-        match expr.kind {
-            ExprKind::Nil
-            | ExprKind::Bool(_)
-            | ExprKind::Int(_)
-            | ExprKind::Float(_)
-            | ExprKind::Str(_) => unreachable!("literals fold"),
+        match self.f.expr(e).kind {
             ExprKind::Vararg => self.vararg(dst, 1).map(|()| None),
-            ExprKind::VarargIndex(key) => self.vararg_index_to(dst, key),
             ExprKind::Local(l) => self.local_to(dst, l),
             ExprKind::Capture(c) => self.capture_to(dst, c),
-            ExprKind::Outer { .. } => Err(self.error("internal error: HIR not analysed")),
             ExprKind::Env => {
                 self.emit(Op::CapGet { dst, cap: 0 });
-                Ok(Some(Origin::Upvalue(b"_ENV".as_slice().into())))
+                Ok(Some(Origin::Upvalue(Name::Text("_ENV"))))
             }
             ExprKind::Global(name) => self.global_to(dst, name),
+            ExprKind::Closure(func) => self.emit_closure(dst, func).map(|()| None),
+            ExprKind::Outer { .. } => Err(self.error("internal error: HIR not analysed")),
+            _ => unreachable!("not a simple expression"),
+        }
+    }
+
+    /// [`Self::expr_to`] for an expression with parts, leaving the value's origin in
+    /// `last_origin`.
+    pub(crate) fn compound_to(&mut self, e: ExprId, dst: u8) -> Result<Step> {
+        let expr = self.f.expr(e);
+        let at = expr.at;
+        self.at(expr.span);
+        self.tasks.push(Task::Free(self.free));
+        if (dst as usize) < self.active && self.writes_dst_early(e) {
+            let src = self.alloc()?;
+            self.tasks.push(Task::Move { dst, src });
+            return self.start(Task::Expr(e, src));
+        }
+        match expr.kind {
+            ExprKind::VarargIndex(key) => self.vararg_index_to(dst, key),
             ExprKind::Index { obj, key } => self.index(dst, obj, key, at),
             ExprKind::Call { .. } | ExprKind::MethodCall { .. } => self.call_to(e, dst),
-            ExprKind::Closure(func) => self.emit_closure(dst, func).map(|()| None),
-            ExprKind::Table(ref entries) => self.table(dst, entries).map(|()| None),
+            ExprKind::Table(ref entries) => self.table(dst, entries),
             ExprKind::Binary { op, lhs, rhs } => self.binary(dst, op, lhs, rhs, at),
-            ExprKind::Unary { op, expr: inner } => self.unary_to(dst, op, inner, at),
+            ExprKind::Unary { op, expr } => self.unary_to(dst, op, expr, at),
             ExprKind::And { lhs, rhs } => self.and_or_to(dst, true, lhs, rhs),
             ExprKind::Or { lhs, rhs } => self.and_or_to(dst, false, lhs, rhs),
-            ExprKind::First(inner) => self.expr_to(inner, dst),
-            ExprKind::Cast {
-                expr: inner,
-                ty,
-                cast,
-            } => self.cast_to(dst, inner, ty, cast, at),
+            ExprKind::First(inner) => self.last_to(inner, dst),
+            ExprKind::Cast { expr, ty, cast } => self.cast_to(dst, expr, ty, cast, at),
+            _ => unreachable!("a simple expression"),
         }
+    }
+
+    /// Evaluates `e` into `dst` as the last part of another expression, which has the same value.
+    fn last_to(&mut self, e: ExprId, dst: u8) -> Result<Step> {
+        if self.is_simple(e) {
+            let origin = self.simple_to(e, dst)?;
+            return self.finish(origin);
+        }
+        self.start(Task::Expr(e, dst))
     }
 
     /// `R[dst] = ...[key]`, a field of the vararg table.
-    fn vararg_index_to(&mut self, dst: u8, key: ExprId) -> Result<Option<Origin>> {
-        let name: Box<[u8]> = match self.const_of(key) {
-            Some(ConstVal::Str(s)) => self.name_bytes(s),
+    fn vararg_index_to(&mut self, dst: u8, key: ExprId) -> Result<Step> {
+        let name = match self.const_of(key) {
+            Some(ConstVal::Str(s)) => s.into(),
             // Lua names no integer key of a vararg table.
-            _ => b"?".as_slice().into(),
+            _ => Name::Text("?"),
         };
         match self.const_of(key) {
-            Some(ConstVal::Str(_)) if &*name == b"n" => {
+            Some(ConstVal::Str(s)) if self.chunk.strings.get(s) == b"n" => {
                 self.emit(Op::VarargLen { dst });
             }
             Some(ConstVal::Int(i @ 1..=255)) => {
-                self.emit(Op::VarargGetInt {
-                    dst,
-                    index: i as u8,
-                });
+                let index = i as u8;
+                self.emit(Op::VarargGetInt { dst, index });
             }
             _ => {
-                let (k, _) = self.operand(key, dst)?;
-                self.emit(Op::VarargGet { dst, key: k });
+                return self.operand(key, dst, move |c, (key, _)| {
+                    c.emit(Op::VarargGet { dst, key });
+                    c.finish(Some(Origin::Field(name)))
+                });
             }
         }
-        Ok(Some(Origin::Field(name)))
+        self.finish(Some(Origin::Field(name)))
     }
 
     /// `R[dst] = l`.
@@ -334,9 +301,7 @@ impl FuncState<'_> {
                 cap: c.0 as u8,
             });
         }
-        Ok(Some(Origin::Upvalue(
-            self.name_bytes(self.f.capture(c).name),
-        )))
+        Ok(Some(Origin::Upvalue(self.f.capture(c).name.into())))
     }
 
     /// `R[dst] = name`, a global.
@@ -351,64 +316,62 @@ impl FuncState<'_> {
                 let key = c.alloc()?;
                 c.load_str(key, name)?;
                 let pc = c.emit(Op::GetIndex { dst, obj: dst, key });
-                c.origin(pc, 0, Some(Origin::Upvalue(b"_ENV".as_slice().into())));
+                c.origin(pc, 0, Some(Origin::Upvalue(Name::Text("_ENV"))));
                 Ok(())
             })?;
         }
-        Ok(Some(Origin::Global(self.name_bytes(name))))
+        Ok(Some(Origin::Global(name.into())))
     }
 
     /// `R[dst] =` the first result of the call `e`.
-    fn call_to(&mut self, e: ExprId, dst: u8) -> Result<Option<Origin>> {
+    fn call_to(&mut self, e: ExprId, dst: u8) -> Result<Step> {
         // Reuse `dst` as the call's base when it is the top temporary.
-        let func = if dst as usize + 1 == self.free && dst as usize >= self.active {
+        if dst as usize + 1 == self.free && dst as usize >= self.active {
             self.free = dst as usize;
-            self.alloc()?
-        } else {
-            self.alloc()?
-        };
-        self.call(e, func, 1, false)?;
-        if func != dst {
-            self.emit(Op::Move { dst, src: func });
         }
-        Ok(None)
+        let func = self.alloc()?;
+        self.then(move |c| {
+            if func != dst {
+                c.emit(Op::Move { dst, src: func });
+            }
+            c.finish(None)
+        });
+        self.call(e, func, 1, false)
     }
 
     /// `R[dst] = op inner`.
-    fn unary_to(&mut self, dst: u8, op: UnOp, inner: ExprId, at: u32) -> Result<Option<Origin>> {
-        let (src, origin) = self.operand(inner, dst)?;
-        self.at_offset(at);
-        let pc = match op {
-            UnOp::Neg => self.emit(Op::Neg { dst, src }),
-            UnOp::Not => self.emit(Op::Not { dst, src }),
-            UnOp::Len => self.emit(Op::Len { dst, src }),
-            UnOp::BNot => self.emit(Op::BNot { dst, src }),
-        };
-        if op != UnOp::Not {
-            self.origin(pc, 0, origin);
-        }
-        Ok(None)
+    fn unary_to(&mut self, dst: u8, op: UnOp, inner: ExprId, at: u32) -> Result<Step> {
+        self.operand(inner, dst, move |c, (src, origin)| {
+            c.at_offset(at);
+            let pc = match op {
+                UnOp::Neg => c.emit(Op::Neg { dst, src }),
+                UnOp::Not => c.emit(Op::Not { dst, src }),
+                UnOp::Len => c.emit(Op::Len { dst, src }),
+                UnOp::BNot => c.emit(Op::BNot { dst, src }),
+            };
+            if op != UnOp::Not {
+                c.origin(pc, 0, origin);
+            }
+            c.finish(None)
+        })
     }
 
     /// `R[dst] = lhs and rhs` (`is_and`) or `R[dst] = lhs or rhs`.
-    fn and_or_to(
-        &mut self,
-        dst: u8,
-        is_and: bool,
-        lhs: ExprId,
-        rhs: ExprId,
-    ) -> Result<Option<Origin>> {
-        let end = self.label();
-        self.expr_to(lhs, dst)?;
-        let jump = if is_and {
-            Op::JumpIfFalse { src: dst, off: 0 }
-        } else {
-            Op::JumpIfTrue { src: dst, off: 0 }
-        };
-        self.jump(jump, end);
-        self.expr_to(rhs, dst)?;
-        self.place(end);
-        Ok(None)
+    fn and_or_to(&mut self, dst: u8, is_and: bool, lhs: ExprId, rhs: ExprId) -> Result<Step> {
+        self.expr_to(lhs, dst, move |c, _| {
+            let end = c.label();
+            let off = 0;
+            let jump = if is_and {
+                Op::JumpIfFalse { src: dst, off }
+            } else {
+                Op::JumpIfTrue { src: dst, off }
+            };
+            c.jump(jump, end);
+            c.expr_to(rhs, dst, move |c, _| {
+                c.place(end);
+                c.finish(None)
+            })
+        })
     }
 
     /// `R[dst] = inner as ty`.
@@ -419,20 +382,19 @@ impl FuncState<'_> {
         ty: Option<ExprId>,
         cast: Cast,
         at: u32,
-    ) -> Result<Option<Origin>> {
-        let (src, _) = self.operand(inner, dst)?;
-        let ty = match ty {
-            Some(ty) => self.expr_any(ty)?.0,
-            None => 0,
-        };
-        self.at_offset(at);
-        self.emit(Op::Cast {
-            dst,
-            src,
-            ty,
-            mode: cast_mode(cast),
-        });
-        Ok(None)
+    ) -> Result<Step> {
+        let mode = cast_mode(cast);
+        self.operand(inner, dst, move |c, (src, _)| {
+            let end = move |c: &mut Self, (ty, _): Value| {
+                c.at_offset(at);
+                c.emit(Op::Cast { dst, src, ty, mode });
+                c.finish(None)
+            };
+            match ty {
+                Some(ty) => c.expr_any(ty, end),
+                None => end(c, (0, None)),
+            }
+        })
     }
 
     /// Whether `e` is a variable named `_ENV`, whose fields Lua calls globals in messages.
@@ -443,198 +405,117 @@ impl FuncState<'_> {
             ExprKind::Capture(c) => Some(self.f.capture(c).name),
             _ => None,
         };
-        name.is_some_and(|n| &*self.name_bytes(n) == b"_ENV")
+        name.is_some_and(|n| self.chunk.strings.get(n) == b"_ENV")
     }
 
     /// `R[dst] = obj[key]`.
-    fn index(&mut self, dst: u8, obj: ExprId, key: ExprId, at: u32) -> Result<Option<Origin>> {
-        let vararg_table =
-            matches!(self.f.expr(obj).kind, ExprKind::Local(l) if Some(l) == self.f.vararg_table);
-        let (o, obj_origin) = self.operand(obj, dst)?;
-        let key_const = self.const_of(key);
-        let short_key = match key_const {
-            Some(ConstVal::Str(s)) => self.str_key(s)?.map(|k| (s, k)),
-            _ => None,
-        };
-        let (pc, origin) = if let Some((s, k)) = short_key {
-            let ic = self.cache();
-            self.at_offset(at);
-            (
-                self.emit(Op::GetField {
-                    dst,
-                    obj: o,
-                    key: k,
-                    ic,
-                }),
-                if self.is_env_variable(obj) {
-                    Origin::Global(self.name_bytes(s))
-                } else {
-                    Origin::Field(self.name_bytes(s))
-                },
-            )
-        } else if let Some(key) = key_const.and_then(ConstVal::u16_key) {
-            let name: &[u8] = if vararg_table { b"?" } else { b"integer index" };
-            self.at_offset(at);
-            (
-                self.emit(Op::GetIndexInt { dst, obj: o, key }),
-                Origin::Field(name.into()),
-            )
-        } else {
-            let (k, _) = self.expr_any(key)?;
-            let origin = match key_const {
-                // A string key past the `Const` operands' range.
-                Some(ConstVal::Str(s)) if self.is_env_variable(obj) => {
-                    Origin::Global(self.name_bytes(s))
-                }
-                Some(ConstVal::Str(s)) => Origin::Field(self.name_bytes(s)),
-                Some(ConstVal::Int(_)) if !vararg_table => {
-                    Origin::Field(b"integer index".as_slice().into())
-                }
-                _ => Origin::Field(b"?".as_slice().into()),
+    fn index(&mut self, dst: u8, obj: ExprId, key: ExprId, at: u32) -> Result<Step> {
+        self.operand(obj, dst, move |c, (o, obj_origin)| {
+            let vararg_table =
+                matches!(c.f.expr(obj).kind, ExprKind::Local(l) if Some(l) == c.f.vararg_table);
+            let key_const = c.const_of(key);
+            let short_key = match key_const {
+                Some(ConstVal::Str(s)) => c.str_key(s)?,
+                _ => None,
             };
-            self.at_offset(at);
-            (
-                self.emit(Op::GetIndex {
+            let origin = match key_const {
+                Some(ConstVal::Str(s)) if c.is_env_variable(obj) => Origin::Global(s.into()),
+                Some(ConstVal::Str(s)) => Origin::Field(s.into()),
+                Some(ConstVal::Int(_)) if !vararg_table => {
+                    Origin::Field(Name::Text("integer index"))
+                }
+                _ => Origin::Field(Name::Text("?")),
+            };
+            let op = if let Some(key) = short_key {
+                let ic = c.cache();
+                Op::GetField {
                     dst,
                     obj: o,
-                    key: k,
-                }),
-                origin,
-            )
-        };
-        self.origin(pc, 0, obj_origin);
-        Ok(Some(origin))
+                    key,
+                    ic,
+                }
+            } else if let Some(key) = key_const.and_then(ConstVal::u16_key) {
+                Op::GetIndexInt { dst, obj: o, key }
+            } else {
+                // Any other key, a string one past the `Const` operands' range too.
+                return c.expr_any(key, move |c, (key, _)| {
+                    c.at_offset(at);
+                    let pc = c.emit(Op::GetIndex { dst, obj: o, key });
+                    c.origin(pc, 0, obj_origin);
+                    c.finish(Some(origin))
+                });
+            };
+            c.at_offset(at);
+            let pc = c.emit(op);
+            c.origin(pc, 0, obj_origin);
+            c.finish(Some(origin))
+        })
     }
 
     /// `e`'s value as a constant operand, when it is a number known at compile time and its
     /// index fits a `Const`.
     fn number_operand(&mut self, e: ExprId) -> Result<Option<Const>> {
         match self.const_of(e) {
-            Some(ConstVal::Int(i)) => self.short_constant(Constant::Int(i)),
-            Some(ConstVal::Float(x)) => self.short_constant(Constant::Float(x)),
+            Some(ConstVal::Int(i)) => self.short_constant(ConstKey::Int(i)),
+            Some(ConstVal::Float(x)) => self.short_constant(ConstKey::Float(x.to_bits())),
             _ => Ok(None),
         }
     }
 
-    fn binary(
-        &mut self,
-        dst: u8,
-        op: BinOp,
-        lhs: ExprId,
-        rhs: ExprId,
-        at: u32,
-    ) -> Result<Option<Origin>> {
+    fn binary(&mut self, dst: u8, op: BinOp, lhs: ExprId, rhs: ExprId, at: u32) -> Result<Step> {
         match op {
-            BinOp::Concat => {
-                let mut parts = vec![lhs];
-                let mut ops = vec![at];
-                let mut rest = rhs;
-                // A chain reports the position of its last operator.
-                let mut at = at;
-                while let ExprKind::Binary {
-                    op: BinOp::Concat,
-                    lhs,
-                    rhs,
-                } = self.f.expr(rest).kind
-                {
-                    at = self.f.expr(rest).at;
-                    parts.push(lhs);
-                    ops.push(at);
-                    rest = rhs;
-                }
-                parts.push(rest);
-                let Ok(count) = u8::try_from(parts.len()) else {
-                    return Err(self.too_many_registers());
-                };
-                let first = self.free as u8;
-                let mut origins = Vec::with_capacity(parts.len());
-                for (i, part) in parts.into_iter().enumerate() {
-                    let r = self.alloc()?;
-                    let from = self.start_of(part);
-                    origins.push(self.expr_to(part, r)?);
-                    if let Some(&op_at) = ops.get(i) {
-                        self.consumed_at(part, from, op_at);
-                    }
-                }
-                self.at_offset(at);
-                let pc = self.emit(Op::Concat { dst, first, count });
-                for (i, origin) in origins.into_iter().enumerate() {
-                    self.origin(pc, i as u8, origin);
-                }
-            }
+            BinOp::Concat => return self.concat(dst, lhs, rhs, at),
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                 let is_false = self.label();
-                let end = self.label();
-                self.compare_jump(op, lhs, rhs, at, false, is_false)?;
-                self.emit(Op::LoadBool { dst, value: true });
-                self.jump(Op::Jump { off: 0 }, end);
-                self.place(is_false);
-                self.emit(Op::LoadBool { dst, value: false });
-                self.place(end);
+                self.then(move |c| {
+                    let end = c.label();
+                    c.emit(Op::LoadBool { dst, value: true });
+                    c.jump(Op::Jump { off: 0 }, end);
+                    c.place(is_false);
+                    c.emit(Op::LoadBool { dst, value: false });
+                    c.place(end);
+                    c.finish(None)
+                });
+                // A chain `a < b < c` holds each result in `dst`, however long it is.
+                let chain = matches!(
+                    self.f.expr(lhs).kind,
+                    ExprKind::Binary {
+                        op: BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge,
+                        ..
+                    }
+                );
+                return self.compare_jump(op, lhs, rhs, at, false, is_false, chain.then_some(dst));
             }
-            _ => {
-                // `k op x` with a numeric literal on the left reads it from the constant table.
-                if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) {
-                    if let Some(k) = self.number_operand(lhs)? {
-                        let (b, b_origin) = self.expr_any(rhs)?;
-                        self.at_offset(at);
-                        let pc = self.emit(match op {
+            // `k op x` with a numeric literal on the left reads it from the constant table.
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
+                if let Some(k) = self.number_operand(lhs)? {
+                    return self.expr_any(rhs, move |c, (b, b_origin)| {
+                        c.at_offset(at);
+                        let pc = c.emit(match op {
                             BinOp::Add => Op::KAdd { dst, k, b },
                             BinOp::Sub => Op::KSub { dst, k, b },
                             BinOp::Mul => Op::KMul { dst, k, b },
                             _ => Op::KDiv { dst, k, b },
                         });
-                        self.origin(pc, 1, b_origin);
-                        return Ok(None);
-                    }
-                }
-                let from = self.start_of(lhs);
-                let (a, a_origin) = self.operand(lhs, dst)?;
-                self.consumed_at(lhs, from, at);
-                // `x + k` and `x - k` with a small integer literal use the immediate forms.
-                let imm = match (op, self.const_of(rhs)) {
-                    (BinOp::Add | BinOp::Sub, Some(ConstVal::Int(k))) => i16::try_from(k).ok(),
-                    _ => None,
-                };
-                if let Some(imm) = imm {
-                    self.at_offset(at);
-                    let pc = self.emit(if op == BinOp::Add {
-                        Op::AddInt { dst, a, imm }
-                    } else {
-                        Op::SubInt { dst, a, imm }
+                        c.origin(pc, 1, b_origin);
+                        c.finish(None)
                     });
-                    self.origin(pc, 0, a_origin);
-                    return Ok(None);
                 }
-                // `x op k` with any other numeric literal reads it from the constant table.
-                if matches!(
-                    op,
-                    BinOp::Add
-                        | BinOp::Sub
-                        | BinOp::Mul
-                        | BinOp::Div
-                        | BinOp::IDiv
-                        | BinOp::Mod
-                        | BinOp::Pow
-                ) {
-                    if let Some(k) = self.number_operand(rhs)? {
-                        self.at_offset(at);
-                        let pc = self.emit(match op {
-                            BinOp::Add => Op::AddK { dst, a, k },
-                            BinOp::Sub => Op::SubK { dst, a, k },
-                            BinOp::Mul => Op::MulK { dst, a, k },
-                            BinOp::Div => Op::DivK { dst, a, k },
-                            BinOp::IDiv => Op::IDivK { dst, a, k },
-                            BinOp::Mod => Op::ModK { dst, a, k },
-                            _ => Op::PowK { dst, a, k },
-                        });
-                        self.origin(pc, 0, a_origin);
-                        return Ok(None);
-                    }
-                }
-                let (b, b_origin) = self.expr_any(rhs)?;
-                self.at_offset(at);
-                let pc = self.emit(match op {
+            }
+            _ => {}
+        }
+        let from = self.next_pc();
+        self.operand(lhs, dst, move |c, (a, a_origin)| {
+            c.consumed_at(lhs, from, at);
+            if let Some(op) = c.constant_rhs(dst, op, a, rhs)? {
+                c.at_offset(at);
+                let pc = c.emit(op);
+                c.origin(pc, 0, a_origin);
+                return c.finish(None);
+            }
+            c.expr_any(rhs, move |c, (b, b_origin)| {
+                c.at_offset(at);
+                let pc = c.emit(match op {
                     BinOp::Add => Op::Add { dst, a, b },
                     BinOp::Sub => Op::Sub { dst, a, b },
                     BinOp::Mul => Op::Mul { dst, a, b },
@@ -647,17 +528,125 @@ impl FuncState<'_> {
                     BinOp::BXor => Op::BXor { dst, a, b },
                     BinOp::Shl => Op::Shl { dst, a, b },
                     BinOp::Shr => Op::Shr { dst, a, b },
-                    _ => unreachable!(),
+                    _ => unreachable!("handled above"),
                 });
-                self.origin(pc, 0, a_origin);
-                self.origin(pc, 1, b_origin);
+                c.origin(pc, 0, a_origin);
+                c.origin(pc, 1, b_origin);
+                c.finish(None)
+            })
+        })
+    }
+
+    /// The instruction for `R[dst] = R[a] op rhs` when `rhs` is a numeric literal that fits it.
+    fn constant_rhs(&mut self, dst: u8, op: BinOp, a: u8, rhs: ExprId) -> Result<Option<Op>> {
+        // `x + k` and `x - k` with a small integer literal use the immediate forms.
+        if let (BinOp::Add | BinOp::Sub, Some(ConstVal::Int(k))) = (op, self.const_of(rhs)) {
+            if let Ok(imm) = i16::try_from(k) {
+                return Ok(Some(if op == BinOp::Add {
+                    Op::AddInt { dst, a, imm }
+                } else {
+                    Op::SubInt { dst, a, imm }
+                }));
             }
         }
-        Ok(None)
+        // `x op k` with any other numeric literal reads it from the constant table.
+        if !matches!(
+            op,
+            BinOp::Add
+                | BinOp::Sub
+                | BinOp::Mul
+                | BinOp::Div
+                | BinOp::IDiv
+                | BinOp::Mod
+                | BinOp::Pow
+        ) {
+            return Ok(None);
+        }
+        Ok(self.number_operand(rhs)?.map(|k| match op {
+            BinOp::Add => Op::AddK { dst, a, k },
+            BinOp::Sub => Op::SubK { dst, a, k },
+            BinOp::Mul => Op::MulK { dst, a, k },
+            BinOp::Div => Op::DivK { dst, a, k },
+            BinOp::IDiv => Op::IDivK { dst, a, k },
+            BinOp::Mod => Op::ModK { dst, a, k },
+            _ => Op::PowK { dst, a, k },
+        }))
+    }
+
+    /// `R[dst] = lhs .. rhs`, where `rhs` may be a chain of more.
+    fn concat(&mut self, dst: u8, lhs: ExprId, rhs: ExprId, at: u32) -> Result<Step> {
+        let mut parts = vec![lhs];
+        let mut ops = vec![at];
+        let mut rest = rhs;
+        while let ExprKind::Binary {
+            op: BinOp::Concat,
+            lhs,
+            rhs,
+        } = self.f.expr(rest).kind
+        {
+            parts.push(lhs);
+            ops.push(self.f.expr(rest).at);
+            rest = rhs;
+        }
+        parts.push(rest);
+        if u8::try_from(parts.len()).is_err() {
+            return Err(self.too_many_registers());
+        }
+        let origins = Vec::with_capacity(parts.len());
+        self.concat_parts(Concat {
+            dst,
+            first: self.free as u8,
+            parts,
+            ops,
+            origins,
+        })
+    }
+
+    /// Evaluates the parts that have no origin yet, then concatenates them all.
+    fn concat_parts(&mut self, mut concat: Concat) -> Result<Step> {
+        while let Some(&part) = concat.parts.get(concat.origins.len()) {
+            let r = self.alloc()?;
+            let from = self.next_pc();
+            if !self.is_simple(part) {
+                self.then(move |c| {
+                    let origin = c.last_origin.take();
+                    c.concat_part(&mut concat, part, from, origin);
+                    c.concat_parts(concat)
+                });
+                return self.start(Task::Expr(part, r));
+            }
+            let origin = self.simple_to(part, r)?;
+            self.concat_part(&mut concat, part, from, origin);
+        }
+        // A chain reports the position of its last operator.
+        self.at_offset(concat.ops[concat.ops.len() - 1]);
+        let pc = self.emit(Op::Concat {
+            dst: concat.dst,
+            first: concat.first,
+            count: concat.parts.len() as u8,
+        });
+        for (i, origin) in concat.origins.into_iter().enumerate() {
+            self.origin(pc, i as u8, origin);
+        }
+        self.finish(None)
+    }
+
+    /// `part` of `concat` is evaluated, by the instructions from `from` on.
+    fn concat_part(
+        &mut self,
+        concat: &mut Concat,
+        part: ExprId,
+        from: usize,
+        origin: Option<Origin>,
+    ) {
+        if let Some(&op_at) = concat.ops.get(concat.origins.len()) {
+            self.consumed_at(part, from, op_at);
+        }
+        concat.origins.push(origin);
     }
 
     /// `R[dst] = { entries }`.
-    fn table(&mut self, dst: u8, entries: &[TableEntry]) -> Result<()> {
+    fn table(&mut self, dst: u8, entries: &'a [TableEntry]) -> Result<Step> {
         let npos = entries
             .iter()
             .filter(|e| matches!(e, TableEntry::Positional(_)))
@@ -669,71 +658,97 @@ impl FuncState<'_> {
             array_hint,
             hash_hint,
         });
-        let base = self.free;
-        let mut pending = 0usize;
-        let mut next_index: u32 = 1;
-        for (i, entry) in entries.iter().enumerate() {
-            match *entry {
-                TableEntry::Positional(v) => {
-                    if i + 1 == entries.len() && self.is_multi(v) {
-                        let r = self.alloc()?;
-                        self.multi(v, r, MULTI)?;
-                        self.emit(Op::SetList {
-                            table: dst,
-                            first: base as u8,
-                            count: MULTI,
-                            start: next_index,
-                        });
-                        pending = 0;
-                        self.free = base;
-                    } else {
-                        let r = self.alloc()?;
-                        self.expr_to(v, r)?;
-                        pending += 1;
-                        if pending == SETLIST_BATCH {
-                            self.flush(dst, base, &mut pending, &mut next_index);
-                        }
-                    }
-                }
-                TableEntry::Keyed(k, v) => self.with_temps(|c| {
-                    let short_key = match c.const_of(k) {
-                        Some(ConstVal::Str(s)) => c.str_key(s)?,
-                        _ => None,
-                    };
-                    if let Some(key) = short_key {
-                        let (src, _) = c.expr_any(v)?;
-                        let ic = c.cache();
-                        c.emit(Op::SetField {
-                            obj: dst,
-                            key,
-                            src,
-                            ic,
-                        });
-                    } else {
-                        let (key, _) = c.expr_any(k)?;
-                        let (src, _) = c.expr_any(v)?;
-                        c.emit(Op::SetIndex { obj: dst, key, src });
-                    }
-                    Ok(())
-                })?,
-            }
-        }
-        if pending > 0 {
-            self.flush(dst, base, &mut pending, &mut next_index);
-        }
-        Ok(())
+        let table = Table {
+            dst,
+            base: self.free,
+            pending: 0,
+            next_index: 1,
+        };
+        self.table_entries(entries, table)
     }
 
-    fn flush(&mut self, table: u8, base: usize, pending: &mut usize, next_index: &mut u32) {
+    fn table_entries(&mut self, entries: &'a [TableEntry], mut table: Table) -> Result<Step> {
+        let mut rest = entries;
+        while let Some((&entry, after)) = rest.split_first() {
+            rest = after;
+            match entry {
+                TableEntry::Positional(v) if rest.is_empty() && self.is_multi(v) => {
+                    let r = self.alloc()?;
+                    self.then(move |c| {
+                        c.emit(Op::SetList {
+                            table: table.dst,
+                            first: table.base as u8,
+                            count: MULTI,
+                            start: table.next_index,
+                        });
+                        c.finish(None)
+                    });
+                    return self.start(Task::Multi(v, r, MULTI));
+                }
+                TableEntry::Positional(v) => {
+                    let r = self.alloc()?;
+                    if !self.is_simple(v) {
+                        self.then(move |c| {
+                            c.positional_done(&mut table);
+                            c.table_entries(rest, table)
+                        });
+                        return self.start(Task::Expr(v, r));
+                    }
+                    self.simple_to(v, r)?;
+                    self.positional_done(&mut table);
+                }
+                TableEntry::Keyed(k, v) => {
+                    self.then(move |c| c.table_entries(rest, table));
+                    self.tasks.push(Task::Free(self.free));
+                    return self.keyed_entry(table.dst, k, v);
+                }
+            }
+        }
+        if table.pending > 0 {
+            self.flush(&mut table);
+        }
+        self.finish(None)
+    }
+
+    /// `R[obj][k] = v`, in a constructor.
+    fn keyed_entry(&mut self, obj: u8, k: ExprId, v: ExprId) -> Result<Step> {
+        let short_key = match self.const_of(k) {
+            Some(ConstVal::Str(s)) => self.str_key(s)?,
+            _ => None,
+        };
+        if let Some(key) = short_key {
+            return self.expr_any(v, move |c, (src, _)| {
+                let ic = c.cache();
+                c.emit(Op::SetField { obj, key, src, ic });
+                c.done()
+            });
+        }
+        self.expr_any(k, move |c, (key, _)| {
+            c.expr_any(v, move |c, (src, _)| {
+                c.emit(Op::SetIndex { obj, key, src });
+                c.done()
+            })
+        })
+    }
+
+    /// One more positional value is evaluated.
+    fn positional_done(&mut self, table: &mut Table) {
+        table.pending += 1;
+        if table.pending == SETLIST_BATCH {
+            self.flush(table);
+        }
+    }
+
+    fn flush(&mut self, table: &mut Table) {
         self.emit(Op::SetList {
-            table,
-            first: base as u8,
-            count: *pending as u8,
-            start: *next_index,
+            table: table.dst,
+            first: table.base as u8,
+            count: table.pending as u8,
+            start: table.next_index,
         });
-        *next_index += *pending as u32;
-        *pending = 0;
-        self.free = base;
+        table.next_index += table.pending as u32;
+        table.pending = 0;
+        self.free = table.base;
     }
 
     /// `...` into `dst..dst+count` (all of it for [`MULTI`]). A function that keeps its
@@ -761,14 +776,14 @@ impl FuncState<'_> {
 
     /// Evaluates a call or `...` at the top of the stack (`base == self.free - 1`), leaving
     /// `nresults` values from `base` (or all of them, setting top, for [`MULTI`]).
-    pub(crate) fn multi(&mut self, e: ExprId, base: u8, nresults: u8) -> Result<()> {
+    pub(crate) fn multi(&mut self, e: ExprId, base: u8, nresults: u8) -> Result<Step> {
         if matches!(self.f.expr(e).kind, ExprKind::Vararg) {
             self.at(self.f.expr(e).span);
             self.vararg(base, nresults)?;
             if nresults != MULTI {
                 self.reserve_to(base as usize + nresults as usize)?;
             }
-            Ok(())
+            self.done()
         } else {
             self.call(e, base, nresults, false)
         }
@@ -776,52 +791,61 @@ impl FuncState<'_> {
 
     /// Compiles a call with its function in register `func`, the top of the stack. With
     /// `tail`, emits `TailCall` instead of `Call`.
-    pub(crate) fn call(&mut self, e: ExprId, func: u8, nresults: u8, tail: bool) -> Result<()> {
+    pub(crate) fn call(&mut self, e: ExprId, func: u8, nresults: u8, tail: bool) -> Result<Step> {
         debug_assert_eq!(func as usize + 1, self.free);
-        let expr = self.f.expr(e);
-        let (nargs, callee_origin) = match &expr.kind {
+        let f = self.f;
+        let at = f.expr(e).at;
+        // With the function and `extra` arguments in place: the others, then the call itself.
+        let rest = move |c: &mut Self, args: &'a ExprList, extra: usize, origin: Option<Origin>| {
+            c.expr_list(args, Want::All, move |c, n| {
+                let nargs = match n {
+                    None => MULTI,
+                    Some(n) => u8::try_from(n + extra)
+                        .ok()
+                        .filter(|&n| n != MULTI)
+                        .ok_or_else(|| c.too_many_registers())?,
+                };
+                c.at_offset(at);
+                let pc = if tail {
+                    c.emit(Op::TailCall { func, nargs })
+                } else {
+                    c.emit(Op::Call {
+                        func,
+                        nargs,
+                        nresults,
+                    })
+                };
+                c.origin(pc, 0, origin);
+                c.free = func as usize + 1;
+                if nresults != MULTI {
+                    c.reserve_to(func as usize + nresults as usize)?;
+                }
+                c.done()
+            })
+        };
+        match &f.expr(e).kind {
             ExprKind::Call { callee, args } => {
-                self.free = func as usize;
-                let r = self.alloc()?;
-                let origin = self.expr_to(*callee, r)?;
-                (self.args(args, 0)?, origin)
+                self.expr_to(*callee, func, move |c, origin| rest(c, args, 0, origin))
             }
             &ExprKind::MethodCall {
                 obj,
                 name,
                 ref args,
             } => {
-                self.method_callee(func, obj, name, expr.at)?;
-                (
-                    self.args(args, 1)?,
-                    Some(Origin::Method(self.name_bytes(name))),
-                )
+                self.free = func as usize;
+                self.expr_any(obj, move |c, obj| {
+                    c.method_callee(func, obj, name, at)?;
+                    let origin = Some(Origin::Method(name.into()));
+                    rest(c, args, 1, origin)
+                })
             }
             _ => unreachable!("not a call"),
-        };
-        self.at_offset(expr.at);
-        let pc = if tail {
-            self.emit(Op::TailCall { func, nargs })
-        } else {
-            self.emit(Op::Call {
-                func,
-                nargs,
-                nresults,
-            })
-        };
-        self.origin(pc, 0, callee_origin);
-        self.free = func as usize + 1;
-        if nresults != MULTI {
-            self.reserve_to(func as usize + nresults as usize)?;
         }
-        Ok(())
     }
 
-    /// Puts `obj`'s method `name` in `func` and `obj` in `func + 1`, for a method call. Out
-    /// of line, to keep `call`'s frame, which nested calls repeat, small.
-    fn method_callee(&mut self, func: u8, obj: ExprId, name: StrId, at: u32) -> Result<()> {
-        self.free = func as usize;
-        let (o, obj_origin) = self.expr_any(obj)?;
+    /// Puts `obj`'s method `name` in `func` and `obj` in `func + 1`, for a method call.
+    fn method_callee(&mut self, func: u8, obj: Value, name: StrId, at: u32) -> Result<()> {
+        let (o, obj_origin) = obj;
         self.free = func as usize;
         self.alloc()?;
         self.alloc()?;
@@ -853,85 +877,106 @@ impl FuncState<'_> {
         Ok(())
     }
 
-    /// Evaluates call arguments above the function (and `self`, `extra` of them), returning
-    /// the `nargs` operand.
-    fn args(&mut self, args: &ExprList, extra: usize) -> Result<u8> {
-        let n = self.expr_list(args, Want::All)?;
-        Ok(match n {
-            None => MULTI,
-            Some(n) => u8::try_from(n + extra)
-                .ok()
-                .filter(|&n| n != MULTI)
-                .ok_or_else(|| self.too_many_registers())?,
-        })
-    }
-
     /// Evaluates a list into consecutive registers starting at the top of the stack. With
-    /// `Want::Exact(n)`, leaves exactly `n` values; with `Want::All`, returns the number of
+    /// `Want::Exact(n)`, leaves exactly `n` values; with `Want::All`, gives `then` the number of
     /// values, or `None` if the list ends in a call or `...` that set top.
-    pub(crate) fn expr_list(&mut self, list: &ExprList, want: Want) -> Result<Option<usize>> {
-        let first = self.free;
-        let items = &list.items;
-        for (i, &item) in items.iter().enumerate() {
-            let last = i + 1 == items.len();
-            match want {
-                Want::Exact(n) if i >= n => self.discard(item)?,
-                Want::Exact(n) if last && self.is_multi(item) => {
-                    return self.multi_exact(item, first, i, n);
-                }
-                Want::All if last && self.is_multi(item) => {
-                    let r = self.alloc()?;
-                    self.multi(item, r, MULTI)?;
-                    return Ok(None);
-                }
-                _ => {
-                    let r = self.alloc()?;
-                    self.expr_to(item, r)?;
-                }
-            }
-        }
-        match want {
-            Want::Exact(n) => self.fill_exact(first, items.len(), n),
-            Want::All => Ok(Some(items.len())),
-        }
-    }
-
-    // The rarer parts of `expr_list`, out of line to keep its frame, which nested calls
-    // repeat, small.
-
-    /// Evaluates `item`, a list entry past the values wanted, for its side effects only.
-    fn discard(&mut self, item: ExprId) -> Result<()> {
-        self.with_temps(|c| {
-            if c.is_multi(item) {
-                let r = c.alloc()?;
-                c.multi(item, r, 0)
-            } else {
-                c.expr_temp(item).map(|_| ())
-            }
-        })
-    }
-
-    /// Evaluates `item`, entry `i` of a list (starting at register `first`) that must give
-    /// exactly `n` values, when it's the last entry and gives several.
-    fn multi_exact(
+    pub(crate) fn expr_list(
         &mut self,
-        item: ExprId,
-        first: usize,
-        i: usize,
-        n: usize,
-    ) -> Result<Option<usize>> {
-        let r = self.alloc()?;
-        let Some(count) = u8::try_from(n - i).ok().filter(|&c| c != MULTI) else {
-            return Err(self.too_many_registers());
-        };
-        self.multi(item, r, count)?;
-        self.free = first + n;
-        self.reserve_to(self.free)?;
-        Ok(Some(n))
+        list: &'a ExprList,
+        want: Want,
+        then: impl FnOnce(&mut Self, Option<usize>) -> Result<Step> + 'a,
+    ) -> Result<Step> {
+        let first = self.free;
+        let i = self.simple_items(list, 0, want)?;
+        if i == list.len() {
+            let n = self.end_list(list, first, want)?;
+            return then(self, n);
+        }
+        self.then(move |c| {
+            let n = c.last_count;
+            then(c, n)
+        });
+        self.list_items(list, i, first, want)
     }
 
-    /// Pads the `len` values of a list starting at register `first` with nils to `n`.
-    fn fill_exact(&mut self, first: usize, len: usize, n: usize) -> Result<Option<usize>> {
+    /// Evaluates the items of `list` from `i` on that are simple, up to the first that isn't or
+    /// that doesn't give exactly one value, and returns its index.
+    fn simple_items(&mut self, list: &ExprList, mut i: usize, want: Want) -> Result<usize> {
+        while let Some(&item) = list.items.get(i) {
+            let last = i + 1 == list.len();
+            let extra = matches!(want, Want::Exact(n) if i >= n);
+            if extra || last && self.is_multi(item) || !self.is_simple(item) {
+                break;
+            }
+            let r = self.alloc()?;
+            self.simple_to(item, r)?;
+            i += 1;
+        }
+        Ok(i)
+    }
+
+    /// [`Self::expr_list`] from item `i` on, leaving the count in `last_count`.
+    fn list_items(
+        &mut self,
+        list: &'a ExprList,
+        i: usize,
+        first: usize,
+        want: Want,
+    ) -> Result<Step> {
+        let i = self.simple_items(list, i, want)?;
+        let Some(&item) = list.items.get(i) else {
+            self.last_count = self.end_list(list, first, want)?;
+            return self.done();
+        };
+        let multi = self.is_multi(item);
+        match want {
+            Want::Exact(n) if i >= n => {
+                // Past the values wanted: evaluated for its side effects only.
+                self.then(move |c| c.list_items(list, i + 1, first, want));
+                self.tasks.push(Task::Free(self.free));
+                let r = self.alloc()?;
+                if multi {
+                    self.start(Task::Multi(item, r, 0))
+                } else {
+                    self.last_to(item, r)
+                }
+            }
+            Want::Exact(n) if multi && i + 1 == list.len() => {
+                let r = self.alloc()?;
+                let Some(count) = u8::try_from(n - i).ok().filter(|&c| c != MULTI) else {
+                    return Err(self.too_many_registers());
+                };
+                self.then(move |c| {
+                    c.free = first + n;
+                    c.reserve_to(c.free)?;
+                    c.last_count = Some(n);
+                    c.done()
+                });
+                self.start(Task::Multi(item, r, count))
+            }
+            Want::All if multi && i + 1 == list.len() => {
+                let r = self.alloc()?;
+                self.then(|c| {
+                    c.last_count = None;
+                    c.done()
+                });
+                self.start(Task::Multi(item, r, MULTI))
+            }
+            _ => {
+                let r = self.alloc()?;
+                self.then(move |c| c.list_items(list, i + 1, first, want));
+                self.start(Task::Expr(item, r))
+            }
+        }
+    }
+
+    /// After the last item of a list that starts at register `first`, which gives one value:
+    /// pads the values with nils if more are wanted, and gives their number.
+    fn end_list(&mut self, list: &ExprList, first: usize, want: Want) -> Result<Option<usize>> {
+        let len = list.len();
+        let Want::Exact(n) = want else {
+            return Ok(Some(len));
+        };
         if len < n {
             let dst = (first + len) as u8;
             let count = (n - len) as u8;
@@ -946,91 +991,58 @@ impl FuncState<'_> {
 
     /// Jumps to `target` if `e` is truthy (`jump_if`) or falsy (`!jump_if`), without
     /// materialising booleans for `not`, `and`, `or` and comparisons.
-    pub(crate) fn cond(&mut self, e: ExprId, jump_if: bool, target: Label) -> Result<()> {
+    pub(crate) fn cond(&mut self, e: ExprId, jump_if: bool, target: Label) -> Result<Step> {
         let expr = self.f.expr(e);
         self.at(expr.span);
         if let Some(v) = self.const_of(e) {
             if v.truthy() == jump_if {
                 self.jump(Op::Jump { off: 0 }, target);
             }
-            return Ok(());
+            return self.done();
         }
         match expr.kind {
             ExprKind::Unary {
                 op: UnOp::Not,
                 expr: inner,
-            } => self.cond(inner, !jump_if, target),
-            ExprKind::And { lhs, rhs } => {
-                if jump_if {
-                    let skip = self.label();
-                    self.cond(lhs, false, skip)?;
-                    self.cond(rhs, true, target)?;
-                    self.place(skip);
-                    Ok(())
-                } else {
-                    self.cond_each(e, false, target)
-                }
+            } => self.start(Task::Cond(inner, !jump_if, target)),
+            // Either operand decides alone: `a or b` jumping when true, `a and b` when false.
+            ExprKind::Or { lhs, rhs } if jump_if => {
+                self.tasks.push(Task::Cond(rhs, true, target));
+                self.start(Task::Cond(lhs, true, target))
             }
-            ExprKind::Or { lhs, rhs } => {
-                if jump_if {
-                    self.cond_each(e, true, target)
-                } else {
-                    let skip = self.label();
-                    self.cond(lhs, true, skip)?;
-                    self.cond(rhs, false, target)?;
-                    self.place(skip);
-                    Ok(())
-                }
+            ExprKind::And { lhs, rhs } if !jump_if => {
+                self.tasks.push(Task::Cond(rhs, false, target));
+                self.start(Task::Cond(lhs, false, target))
+            }
+            ExprKind::And { lhs, rhs } | ExprKind::Or { lhs, rhs } => {
+                let skip = self.label();
+                self.tasks.push(Task::Place(skip));
+                self.tasks.push(Task::Cond(rhs, jump_if, target));
+                self.start(Task::Cond(lhs, !jump_if, skip))
             }
             ExprKind::Binary {
                 op: op @ (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge),
                 lhs,
                 rhs,
-            } => self.compare_jump(op, lhs, rhs, expr.at, jump_if, target),
-            _ => self.with_temps(|c| {
-                let (src, _) = c.expr_any(e)?;
-                let op = if jump_if {
-                    Op::JumpIfTrue { src, off: 0 }
-                } else {
-                    Op::JumpIfFalse { src, off: 0 }
-                };
-                c.jump(op, target);
-                Ok(())
-            }),
+            } => self.compare_jump(op, lhs, rhs, expr.at, jump_if, target, None),
+            _ => {
+                self.tasks.push(Task::Free(self.free));
+                self.expr_any(e, move |c, (src, _)| {
+                    let op = if jump_if {
+                        Op::JumpIfTrue { src, off: 0 }
+                    } else {
+                        Op::JumpIfFalse { src, off: 0 }
+                    };
+                    c.jump(op, target);
+                    c.done()
+                })
+            }
         }
-    }
-
-    /// [`Self::cond`] for a chain of `or`s that jumps when true, or of `and`s that jumps when
-    /// false: each operand in turn jumps to `target` the same way. In a loop, since the chain
-    /// is a tree as deep as it is long.
-    fn cond_each(&mut self, e: ExprId, jump_if: bool, target: Label) -> Result<()> {
-        let same = |c: &Self, e: ExprId| match c.f.expr(e).kind {
-            ExprKind::Or { lhs, rhs } if jump_if => Some((lhs, rhs)),
-            ExprKind::And { lhs, rhs } if !jump_if => Some((lhs, rhs)),
-            _ => None,
-        };
-        let Some((lhs, rhs)) = same(self, e) else {
-            return self.cond(e, jump_if, target);
-        };
-        if same(self, lhs).is_none() {
-            self.cond(lhs, jump_if, target)?;
-            return self.cond(rhs, jump_if, target);
-        }
-        let mut rest = Vec::new();
-        let mut first = e;
-        while let Some((lhs, rhs)) = same(self, first) {
-            rest.push(rhs);
-            first = lhs;
-        }
-        self.cond(first, jump_if, target)?;
-        for &rhs in rest.iter().rev() {
-            self.cond(rhs, jump_if, target)?;
-        }
-        Ok(())
     }
 
     /// Evaluates `lhs op rhs` (left operand first) and jumps to `target` when the comparison's
     /// result equals `jump_if`. `a > b` is tested as `b < a`.
+    #[allow(clippy::too_many_arguments)]
     fn compare_jump(
         &mut self,
         op: BinOp,
@@ -1039,44 +1051,58 @@ impl FuncState<'_> {
         at: u32,
         jump_if: bool,
         target: Label,
-    ) -> Result<()> {
-        self.with_temps(|c| c.compare_jump_in(op, lhs, rhs, at, jump_if, target))
-    }
-
-    /// [`Self::compare_jump`]'s instructions, leaving its temporaries allocated.
-    fn compare_jump_in(
-        &mut self,
-        op: BinOp,
-        lhs: ExprId,
-        rhs: ExprId,
-        at: u32,
-        jump_if: bool,
-        target: Label,
-    ) -> Result<()> {
+        dst: Option<u8>,
+    ) -> Result<Step> {
+        self.tasks.push(Task::Free(self.free));
         // A small integer literal on either side uses an immediate form.
         let small = |c: Option<ConstVal>| match c {
             Some(ConstVal::Int(k)) => i8::try_from(k).ok(),
             _ => None,
         };
         let (rk, lk) = (small(self.const_of(rhs)), small(self.const_of(lhs)));
-        if rk.is_some() || lk.is_some() {
-            // `k op x` is tested as `x op' k`, with the same operand order
-            // in error messages.
-            let (x, imm, op) = match rk {
-                Some(imm) => (lhs, imm, op),
-                None => {
-                    let flipped = match op {
-                        BinOp::Lt => BinOp::Gt,
-                        BinOp::Le => BinOp::Ge,
-                        BinOp::Gt => BinOp::Lt,
-                        BinOp::Ge => BinOp::Le,
-                        other => other,
-                    };
-                    (rhs, lk.expect("one side is a small integer"), flipped)
-                }
-            };
-            let (a, _) = self.expr_any(x)?;
-            self.at_offset(at);
+        // `k op x` is tested as `x op' k`, with the same operand order in error messages.
+        let (x, imm, op) = match (rk, lk) {
+            (Some(imm), _) => (lhs, imm, op),
+            (None, Some(imm)) => {
+                let flipped = match op {
+                    BinOp::Lt => BinOp::Gt,
+                    BinOp::Le => BinOp::Ge,
+                    BinOp::Gt => BinOp::Lt,
+                    BinOp::Ge => BinOp::Le,
+                    other => other,
+                };
+                (rhs, imm, flipped)
+            }
+            (None, None) => {
+                return self.scratch_operand(lhs, dst, move |c, (x, _)| {
+                    c.expr_any(rhs, move |c, (y, _)| {
+                        c.at_offset(at);
+                        let off = 0;
+                        let jump = match (op, jump_if) {
+                            (BinOp::Eq, true) | (BinOp::Ne, false) => {
+                                Op::JumpEq { a: x, b: y, off }
+                            }
+                            (BinOp::Eq, false) | (BinOp::Ne, true) => {
+                                Op::JumpNe { a: x, b: y, off }
+                            }
+                            (BinOp::Lt, true) => Op::JumpLt { a: x, b: y, off },
+                            (BinOp::Lt, false) => Op::JumpNotLt { a: x, b: y, off },
+                            (BinOp::Le, true) => Op::JumpLe { a: x, b: y, off },
+                            (BinOp::Le, false) => Op::JumpNotLe { a: x, b: y, off },
+                            (BinOp::Gt, true) => Op::JumpLt { a: y, b: x, off },
+                            (BinOp::Gt, false) => Op::JumpNotLt { a: y, b: x, off },
+                            (BinOp::Ge, true) => Op::JumpLe { a: y, b: x, off },
+                            (BinOp::Ge, false) => Op::JumpNotLe { a: y, b: x, off },
+                            _ => unreachable!("not a comparison"),
+                        };
+                        c.jump(jump, target);
+                        c.done()
+                    })
+                });
+            }
+        };
+        self.scratch_operand(x, dst, move |c, (a, _)| {
+            c.at_offset(at);
             let off = 0;
             let want = jump_if;
             let jump = match op {
@@ -1093,28 +1119,9 @@ impl FuncState<'_> {
                 BinOp::Ge => Op::JumpGeInt { a, imm, want, off },
                 _ => unreachable!("not a comparison"),
             };
-            self.jump(jump, target);
-            return Ok(());
-        }
-        let (x, _) = self.expr_any(lhs)?;
-        let (y, _) = self.expr_any(rhs)?;
-        self.at_offset(at);
-        let off = 0;
-        let jump = match (op, jump_if) {
-            (BinOp::Eq, true) | (BinOp::Ne, false) => Op::JumpEq { a: x, b: y, off },
-            (BinOp::Eq, false) | (BinOp::Ne, true) => Op::JumpNe { a: x, b: y, off },
-            (BinOp::Lt, true) => Op::JumpLt { a: x, b: y, off },
-            (BinOp::Lt, false) => Op::JumpNotLt { a: x, b: y, off },
-            (BinOp::Le, true) => Op::JumpLe { a: x, b: y, off },
-            (BinOp::Le, false) => Op::JumpNotLe { a: x, b: y, off },
-            (BinOp::Gt, true) => Op::JumpLt { a: y, b: x, off },
-            (BinOp::Gt, false) => Op::JumpNotLt { a: y, b: x, off },
-            (BinOp::Ge, true) => Op::JumpLe { a: y, b: x, off },
-            (BinOp::Ge, false) => Op::JumpNotLe { a: y, b: x, off },
-            _ => unreachable!("not a comparison"),
-        };
-        self.jump(jump, target);
-        Ok(())
+            c.jump(jump, target);
+            c.done()
+        })
     }
 }
 

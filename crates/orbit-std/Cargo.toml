@@ -13,7 +13,7 @@ orbit = { path = "../orbit", default-features = false }
 orbit-lua-text = { path = "../orbit-lua-text" }
 orbit-ffi = { path = "../orbit-ffi", optional = true }
 serde = { version = "1", default-features = false, features = ["std"], optional = true }
-serde_json = { version = "1", default-features = false, features = ["std"], optional = true }
+serde_json = { version = "1", default-features = false, features = ["std", "float_roundtrip"], optional = true }
 libc = "0.2"
 
 [dev-dependencies]

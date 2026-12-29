@@ -66,7 +66,10 @@ struct Checker<'a> {
     seen_blocks: Vec<bool>,
     declared: Vec<bool>,
     placed: Vec<bool>,
-    loops: u32,
+    /// Blocks still to check, and whether each is inside a loop. Their order doesn't matter to
+    /// any check, so nesting needs no recursion.
+    blocks: Vec<(BlockId, bool)>,
+    in_loop: bool,
 }
 
 impl<'a> Checker<'a> {
@@ -82,7 +85,8 @@ impl<'a> Checker<'a> {
             seen_blocks: vec![false; f.blocks.len()],
             declared: vec![false; f.locals.len()],
             placed: vec![false; f.labels.len()],
-            loops: 0,
+            blocks: vec![(f.body, false)],
+            in_loop: false,
         }
     }
 
@@ -98,7 +102,10 @@ impl<'a> Checker<'a> {
             }
             self.declare(t)?;
         }
-        self.block(self.f.body)?;
+        while let Some((b, in_loop)) = self.blocks.pop() {
+            self.in_loop = in_loop;
+            self.block(b)?;
+        }
         if let Some(i) = self.placed.iter().position(|p| !p) {
             return Err(format!("label {i} is never placed"));
         }
@@ -273,11 +280,12 @@ impl<'a> Checker<'a> {
         Ok(())
     }
 
-    fn loop_body(&mut self, b: BlockId) -> Check {
-        self.loops += 1;
-        let r = self.block(b);
-        self.loops -= 1;
-        r
+    fn inner_block(&mut self, b: BlockId) {
+        self.blocks.push((b, self.in_loop));
+    }
+
+    fn loop_body(&mut self, b: BlockId) {
+        self.blocks.push((b, true));
     }
 
     fn list(&mut self, list: &ExprList) -> Check {
@@ -324,22 +332,22 @@ impl<'a> Checker<'a> {
                 self.list(values)?;
             }
             StmtKind::Eval(e) => self.expr(*e)?,
-            StmtKind::Block(b) => self.block(*b)?,
+            StmtKind::Block(b) => self.inner_block(*b),
             StmtKind::If { arms, else_ } => {
                 for &(cond, body) in arms {
                     self.expr(cond)?;
-                    self.block(body)?;
+                    self.inner_block(body);
                 }
                 if let Some(b) = else_ {
-                    self.block(*b)?;
+                    self.inner_block(*b);
                 }
             }
             StmtKind::While { cond, body } => {
                 self.expr(*cond)?;
-                self.loop_body(*body)?;
+                self.loop_body(*body);
             }
             StmtKind::Repeat { body, until } => {
-                self.loop_body(*body)?;
+                self.loop_body(*body);
                 self.expr(*until)?;
             }
             StmtKind::NumericFor {
@@ -356,7 +364,7 @@ impl<'a> Checker<'a> {
                     self.expr(*step)?;
                 }
                 self.declare(*var)?;
-                self.loop_body(*body)?;
+                self.loop_body(*body);
             }
             StmtKind::GenericFor {
                 vars,
@@ -370,7 +378,7 @@ impl<'a> Checker<'a> {
                 if vars.is_empty() {
                     return Err("generic for with no variables".into());
                 }
-                self.loop_body(*body)?;
+                self.loop_body(*body);
             }
             StmtKind::Goto(l) => self.label(*l)?,
             StmtKind::Label(l) => {
@@ -380,7 +388,7 @@ impl<'a> Checker<'a> {
                 }
             }
             StmtKind::Break => {
-                if self.loops == 0 {
+                if !self.in_loop {
                     return Err("break outside a loop".into());
                 }
             }
